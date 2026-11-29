@@ -87,11 +87,27 @@ TA_DIRS="/vendor/firmware_mnt/image /vendor/firmware"
 # 610,2618 and size 220, so its centre is 720,2728
 SENSOR=${OMAMOBILE_FP_SENSOR:-720,2728,110}
 PANEL=1440x3120
-HBM_FIRST=${OMAMOBILE_FP_HBM_FIRST:-0}
 HAT_MODE=${OMAMOBILE_FP_HAT_MODE:-gatekeeper}
-# How long the bridge waits with the panel at full brightness before it
-# tells the HAL the finger is lit: 300 ms gave clean captures (section 7)
-HBM_SETTLE_MS=${OMAMOBILE_FP_HBM_SETTLE_MS:-300}
+# The capture cycle is OxygenOS 10's (FINGERPRINT-PLAN.md section 8, read in
+# the owner's image): HBM and a dim layer for as long as a capture is
+# wanted, the pressed disc on touch-down, UI ready when the shell has
+# presented the frame with the disc. Stock's values:
+#  - the pressed disc: radius 136 px, warm white (fod_flash_icon);
+#  - the touch area: a 232 px square around the sensor (half side 116);
+#  - the dim layer's alpha by backlight level (0-1023), stock kernel's
+#    table, linear in between (its other table differs above 800 only);
+#    an empty OMAMOBILE_FP_DIM_TABLE turns the dim layer off.
+DISC_R=${OMAMOBILE_FP_DISC_R:-136}
+DISC_RGB=${OMAMOBILE_FP_DISC_RGB:-#ffffe6}
+TOUCH_AREA=${OMAMOBILE_FP_TOUCH_AREA:-116}
+DIM_TABLE=${OMAMOBILE_FP_DIM_TABLE-0:255,1:241,2:240,3:238,4:236,6:235,10:231,20:223,30:216,45:208,70:197,100:185,150:175,227:153,300:136,400:118,500:102,600:89,800:66,1023:42}
+# From the shell's presented frame to the panel (a frame or so), and the
+# longest wait for the shell before UI ready goes anyway (the HAL waits 500)
+UI_FRAME_MS=${OMAMOBILE_FP_UI_FRAME_MS:-20}
+UI_WAIT_MS=${OMAMOBILE_FP_UI_WAIT_MS:-400}
+# Only when a press turns HBM on itself (the screen had just come on): the
+# panel's frames from the HBM command to a lit frame
+HBM_SETTLE_MS=${OMAMOBILE_FP_HBM_SETTLE_MS:-150}
 # At boot the unit can start before udev has loaded the drivers: wait this
 # long for the nodes, the touchscreen and the panel's hbm attribute
 WAIT_DEVICES_S=${OMAMOBILE_FP_WAIT_DEVICES_S:-90}
@@ -114,6 +130,8 @@ if [[ ${OMAMOBILE_FP_TEST:-} == 1 ]]; then
   UIDIR=${OMAMOBILE_FP_UIDIR:-$UIDIR}
 fi
 INHIBITDIR=$UIDIR/inhibit
+# The shell writes the ui-state frame it has presented here, one file per user
+SHOWNDIR=$UIDIR/shown
 MARKER=$RUN/started
 ROOT=$RUN/root
 NSPID=$RUN/ns.pid
@@ -137,7 +155,7 @@ die() { say "error: $*"; exit 1; }
 if [[ -f $STATE/paths.conf ]]; then
   while IFS='=' read -r k v; do
     case $k in
-      QSEECOMD|FP_HAL|KEYMASTER|GATEKEEPER|TA_DIRS|SENSOR|HBM_FIRST|HAT_MODE) printf -v "$k" '%s' "$v" ;;
+      QSEECOMD|FP_HAL|KEYMASTER|GATEKEEPER|TA_DIRS|SENSOR|HAT_MODE) printf -v "$k" '%s' "$v" ;;
     esac
   done < <(grep -E '^[A-Z_]+=' "$STATE/paths.conf")
 fi
@@ -200,6 +218,22 @@ touch_event() {
 hbm_attr() {
   local f
   for f in /sys/class/backlight/*/device/hbm /sys/bus/mipi-dsi/devices/*/hbm; do
+    [[ -f $f ]] && { echo "$f"; return; }
+  done
+}
+
+# The panel's backlight level (the user's brightness; HBM leaves it alone)
+brightness_attr() {
+  local f
+  for f in /sys/class/backlight/*/device/hbm; do
+    [[ -f ${f%/device/hbm}/brightness ]] && { echo "${f%/device/hbm}/brightness"; return; }
+  done
+}
+
+# The panel connector's DPMS state (On/Off)
+dpms_attr() {
+  local f
+  for f in /sys/class/drm/card*-DSI-1/dpms; do
     [[ -f $f ]] && { echo "$f"; return; }
   done
 }
@@ -306,6 +340,13 @@ setup_sys() {
   mkdir -p "$sys/omamobile"
   [[ -n $HBM_ATTR ]] && bind "$HBM_ATTR" "$sys/omamobile/hbm"
   [[ -n $NOTIFY_ATTR ]] && bind "$NOTIFY_ATTR" "$sys/omamobile/fp_notify"
+  # read-only: the dim layer follows the brightness, the light the screen
+  if [[ -n $BRIGHTNESS_ATTR ]]; then
+    bind "$BRIGHTNESS_ATTR" "$sys/omamobile/brightness" ro
+  fi
+  if [[ -n $DPMS_ATTR ]]; then
+    bind "$DPMS_ATTR" "$sys/omamobile/dpms" ro
+  fi
   # What OnePlus's HAL reads around every capture (traced on the phone):
   # the display's AOD state (0: off) and its dim-layer node, which it
   # writes (a dummy here: the shell dims the screen itself). Not the
@@ -357,6 +398,8 @@ setup_dev() {
   install -d -m 0755 "$UIDIR"
   rm -f "$UIDIR/state.json" "$UIDIR/state.json.new"
   install -d -m 1777 "$INHIBITDIR"
+  rm -rf "$SHOWNDIR"
+  install -d -m 1777 "$SHOWNDIR"
   bind "$UIDIR" "$dev/socket/omamobile-fp-ui"
   mount -t binder binder "$dev/binderfs"
   for n in binder hwbinder vndbinder; do
@@ -456,7 +499,7 @@ wait_prop() { # $1 name, $2 value, $3 timeout s
 }
 
 declare -A PIDS=()
-HBM_ATTR= NOTIFY_ATTR=
+HBM_ATTR= NOTIFY_ATTR= BRIGHTNESS_ATTR= DPMS_ATTR=
 
 start() {
   local stage=${1:-bridge}
@@ -477,6 +520,9 @@ start() {
   [[ $stage == bridge && ! -x $BRIDGE ]] && die "no bridge at $BRIDGE"
   [[ $stage == bridge && -z $(touch_event) ]] && die "no touchscreen ($TOUCH_NAME)"
   HBM_ATTR=$(hbm_attr) NOTIFY_ATTR=$(notify_attr)
+  BRIGHTNESS_ATTR=$(brightness_attr) DPMS_ATTR=$(dpms_attr)
+  [[ -n $BRIGHTNESS_ATTR ]] || say "no backlight level: no dim layer under HBM"
+  [[ -n $DPMS_ATTR ]] || say "no DPMS state: the screen is taken as always on"
   if [[ -z ${OMAMOBILE_FP_IN_NS:-} ]]; then
     if [[ -e $MARKER ]]; then
       die "the stack already started this boot ($(cat "$MARKER" 2>/dev/null || true)): QSEE keeps its apps and listeners until a reboot. Reboot to start fingerprint again"
@@ -536,8 +582,12 @@ start() {
       --hbm /sys/omamobile/hbm --notify /sys/omamobile/fp_notify \
       --ui-state /dev/socket/omamobile-fp-ui/state.json \
       --inhibit /dev/socket/omamobile-fp-ui/inhibit --panel "$PANEL" \
-      --sensor "$SENSOR" --hbm-first "$HBM_FIRST" --hat-mode "$HAT_MODE" \
-      --hbm-settle-ms "$HBM_SETTLE_MS"
+      --shown /dev/socket/omamobile-fp-ui/shown \
+      --brightness /sys/omamobile/brightness --dpms /sys/omamobile/dpms \
+      --sensor "$SENSOR" --hat-mode "$HAT_MODE" --hbm-settle-ms "$HBM_SETTLE_MS" \
+      --disc-r "$DISC_R" --disc-rgb "$DISC_RGB" --touch-area "$TOUCH_AREA" \
+      --ui-frame-ms "$UI_FRAME_MS" --ui-wait-ms "$UI_WAIT_MS" \
+      ${DIM_TABLE:+--dim-table "$DIM_TABLE"}
   fi
 
   say "stage $stage running"

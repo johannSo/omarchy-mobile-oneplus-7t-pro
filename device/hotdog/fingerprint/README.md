@@ -44,12 +44,15 @@ Omarchy lock (PAM omarchy-lock-fingerprint) / sudo / polkit
          into /var/lib/omamobile-fp-hotdog/{persist,data}; no block devices
 ```
 
-Capture sequence for a finger inside the circle during ENROLL or AUTH:
-`notify touchdown` -> `hbm 1` -> `--hbm-settle-ms` (60) -> `notify
-ui_ready`. With `--hbm-first 1` the order is `hbm 1`, settle, `touchdown`,
-`ui_ready`. On lift the bridge sends `notify touchup`, then `hbm 0`. It
-refreshes HBM every 2 s while the finger stays, and the panel driver turns
-HBM off by itself after 3 s.
+The capture cycle is OxygenOS 10's ([FINGERPRINT-PLAN](../FINGERPRINT-PLAN.md)
+§8; the bridge's header has it in full). While an ENROLL or AUTH runs with
+the screen on, the panel stays in HBM under the shell's dim layer. A touch
+that lands in the 232 px square around the sensor sends `notify touchdown`
+and lights the pressed disc; `notify ui_ready` follows when the shell has
+presented the frame with the disc. Lift, a result, a bad-capture hint or
+an error drop the disc with `notify ui_disappear`; `notify touchup` goes
+out when the finger lifts. The panel driver turns HBM off by itself 3 s
+after the bridge's last refresh.
 
 ## Protocol coverage
 
@@ -78,7 +81,7 @@ before the plan's HAL step. The runner takes overrides from
 - `qseecomd` at `/vendor/bin/qseecomd`, and that it sets `vendor.sys.listeners.registered=true` (older builds: `sys.listeners.registered`)
 - the Goodix TA's name and files (`.mdt`/`.bNN`), and where libQSEEComAPI looks for them (`/vendor/firmware_mnt/image`, `/vendor/firmware`, `/firmware/image`). Its name goes into `qcom_qseecom_compat`'s `app_allowlist`
 - the ion heap ids libQSEEComAPI asks for (`qsecom` 27, `qsecom_ta` 19), and the ion ABI it speaks (new vs legacy). Overrides: `OMAMOBILE_FP_ION_HEAPS`, `OMAMOBILE_FP_ION_ABI`
-- which goodix-fp netlink events the HAL waits for (touchdown, ui_ready), their numbers (module parameters in the kernel) and their order (`--hbm-first`)
+- which goodix-fp netlink events the HAL waits for and their numbers (module parameters in the kernel): read in the HAL, FINGERPRINT-PLAN §8.1
 - whether the HAL writes OnePlus sysfs nodes of its own (display dim layer, HBM) that do not exist here
 - the properties the HAL reads (`props-hotdog.conf`)
 - the TA's and HAL's file paths that stock kept on persist and data (the runner offers `/persist`, `/mnt/vendor/persist`, `/data/vendor/tzstorage`, `/data/vendor_de/0/fpdata`)

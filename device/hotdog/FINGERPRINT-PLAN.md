@@ -1,6 +1,21 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Fingerprint plan (hotdog / SM8150): fingerprint unlock on the lock screen
 
+**Status (2026-11-29): the OxygenOS cycle runs on the phone** (§8.5):
+8 of 8 unlocks on the first touch, about 260-380 ms from touch to match,
+where the cycle of 2026-11-04 needed about five touches. The goodix-fp
+`ui_disappear` change runs as a module in `updates/` until a kernel
+carries it (`omamobile-hotdog-fp-cycle`,
+`~/omamobile-kernel/wt-hotdog-fp-cycle`); `omamobile-device-hotdog` 0.1.29,
+`omamobile-shell` 0.2.161.
+
+**Status (2026-11-28): the capture cycle rewritten to be OxygenOS 10's**
+(§8): unlock needed about five touches with the cycle of 2026-11-04, and
+§8 says why. Written and built on the laptop; its runbook (§8.4) has not
+run yet. Kernel commit on `omamobile-hotdog-fp-cycle`
+(`~/omamobile-kernel/wt-hotdog-fp-cycle`), `omamobile-device-hotdog`
+0.1.29, `omamobile-shell` 0.2.161.
+
 **Status (2026-11-05): works** from the kernel and the package, with no hand
 steps (§7 Results). The rest of this section is the plan as written before
 the first run.
@@ -468,3 +483,212 @@ TrustZone and modem images are the phone's. The `.ops` (md5 as in its
   (U3), the ion heap mask (`carveoutIonInit` in `libgf_ud_hal.so`), the
   netlink events (U6), the auth-token check (U7), and the system libraries
   the chroot needs from `system_a`.
+
+## 8. The capture cycle, as OxygenOS 10 runs it (2026-11-28)
+
+Unlock needed about five touches. The owner asked for the cycle to be
+exactly Android's, so it was read out of the owner's own OxygenOS 10.0.14
+image (laptop only, nothing on the phone): `libgf_ud_hal.so`,
+`goodix.fod.msmnile.so`, OnePlus's SystemUI (`product_a`), `services.jar`,
+the display HAL service and the stock kernel in `boot_a`. Function names
+and addresses below are file addresses in those binaries. Nothing of them
+is in the repository.
+
+### 8.1 What stock does
+
+**The HAL** (`libgf_ud_hal.so`, read in code):
+
+| netlink byte | HAL event | effect |
+| --- | --- | --- |
+| 1 | IRQ | asks the TA for the IRQ type |
+| 2 / 3 | screen off / on | `screenState(0/1)`, a TA command |
+| 4 | FINGER_DOWN | starts an attempt (`onAuthDownEvt`) |
+| 5 | FINGER_UP | `notifyAuthUpEvt` |
+| 6 | UI_READY | **sets the global "finger ready" flag** |
+| 7 | UI_DISAPPEAR | **clears it**; nothing else does |
+
+- An attempt (`onAuthDownEvt`): ACQUIRED vendor 0 (finger down), writes
+  `notify_dim` 2, wakes the sensor, then `wait_for_finger_ready` polls the
+  flag every 2.5 ms for 500 ms (on timeout it logs and goes on), takes a
+  CPU perf lock, captures (`Sensor::captureImage` wants the flag set and
+  no UP queued before and after, else TOO_FAST), and authenticates in the
+  TA with the battery temperature and a "light" value that is always 0.
+  The order of touchdown and UI ready doesn't matter.
+- **Our bug**: we never sent 7, so after the first touch the flag stayed
+  set, and every later capture ran at touchdown, before the disc and HBM
+  were lit (the bridge sent touchdown, then HBM, then 300 ms, then UI
+  ready). Dark images then come back as NOT_LIVE_FINGER or low quality,
+  which is what §7 recorded for about half of all touches. That link is
+  inferred; the flag is read in code.
+- Within one touch the HAL captures again only on a plain no-match, up to
+  the TA's own limit, and only while no UP is queued. NOT_LIVE_FINGER,
+  RESIDUAL and NOT_MATCH_NOT_LIVE end the touch at once, as AUTHENTICATED
+  with fid 0. Preprocess failures, UI-ready timeouts and DSP errors come as
+  ERROR vendor 6.
+- After a reject the HAL stays in authenticate: the next FINGER_DOWN starts
+  the next attempt. It has no lockout of its own (its fail counter is never
+  compared).
+- It never writes the `hbm` node in a normal attempt (only factory tests
+  do). Without the CDSP it skips a second "cache authenticate" pass on a
+  no-match; whether liveness is weaker without it is the TA's business.
+
+**SystemUI, the display HAL and the stock kernel** (read in code and
+resources):
+
+- For as long as fingerprint auth listens on an interactive screen,
+  SystemUI keeps `notify_dim` on. The kernel then puts a black layer over
+  the whole screen, under the fingerprint layers, with an alpha that
+  follows the backlight level, and sends `HBM_ON_5` (our panel driver's
+  `hbm`). HBM and the dim layer cover the whole listening period, not one
+  press. The dim layer keeps the screen as bright as it was.
+- The pressed disc: 272 px, a solid disc of RGB 255,255,230 whose edge
+  fades out over about 9 px, centred on the sensor (y 2728; x taken as the
+  panel's centre). Its touch window is a 232 px square on the same centre.
+- On ACTION_DOWN in that window SystemUI shows the disc (`notify_fppress`),
+  and the touch driver sends netlink 4. At the frame that shows the disc
+  the kernel sends netlink 6. No fixed delay. If the HAL hasn't reported
+  the finger down (ACQUIRED vendor 0) within 1 s, SystemUI drops the press.
+- On ACTION_UP the disc goes (netlink 7) and the touch driver sends 5. HBM
+  and the dim layer stay.
+- On a reject, any acquired code other than GOOD or vendor, or an error,
+  SystemUI drops the disc even with the finger still down, and the touch
+  tracker takes a new press only after a lift.
+- FingerprintService keeps `authenticate()` running after a reject and
+  locks out after 5 in a row (30 s on AOSP). OnePlus's build may make that
+  permanent until the PIN for in-display sensors; not confirmed for hotdog.
+- The dim alpha table (backlight level 0-1023 to alpha 0-255), one of two
+  in the stock kernel, which differ above 800 only; which one this panel
+  uses is unknown, the runner has the first:
+  0:255, 1:241, 2:240, 3:238, 4:236, 6:235, 10:231, 20:223, 30:216,
+  45:208, 70:197, 100:185, 150:175, 227:153, 300:136, 400:118, 500:102,
+  600:89, 800:66, 1023:42 (the other ends 1023:30).
+
+### 8.2 What changed
+
+- **goodix-fp** (kernel, `omamobile-hotdog-fp-cycle`): the notify word
+  `ui_disappear`, netlink 7. A module (`CONFIG_GOODIX_FP=m`).
+- **The bridge** (`fingerprint/omamobile-fp-hotdog-bridge.cpp`), its header
+  has the whole cycle:
+  - HBM on, and the dim alpha published, for as long as an AUTH or ENROLL
+    runs with the screen on (the dim layer is drawn first, then HBM);
+    refreshed every 2 s; off when nothing listens, the screen goes off or
+    the on-screen keyboard covers the sensor.
+  - A press is a touch that lands in the 232 px square while a capture is
+    wanted: touchdown, the disc ("lit" in the ui-state), and UI ready 20 ms
+    after the shell reports the frame with the disc presented (at most
+    400 ms after the press). A finger already down, or one that slides in,
+    is no press.
+  - The press ends with UI disappear on lift, on any result, on a
+    bad-capture hint, on ERROR vendor 6, on a sample taken in enrollment,
+    or when the HAL reports no finger down within 1 s. touchup goes out at
+    the lift.
+  - A reject answers NOMATCH and keeps the HAL's authenticate for the
+    client's next AUTH (3 s); a result in that gap goes to the next AUTH.
+    The fifth reject in a row answers LOCKOUT for 30 s.
+  - Screen off and on go to the HAL as fb_black and fb_unblack.
+- **The runner**: binds the backlight level and the DSI connector's `dpms`
+  read-only, makes `/run/omamobile-fp-ui/shown` (sticky, world-writable)
+  and passes stock's values (`OMAMOBILE_FP_DISC_R`, `_DISC_RGB`,
+  `_TOUCH_AREA`, `_DIM_TABLE`, `_UI_FRAME_MS`, `_UI_WAIT_MS` override them;
+  `OMAMOBILE_FP_HBM_FIRST` is gone).
+- **The shell** (`omamobile.fingerprint`): with that bridge's file it draws
+  the dim layer over the whole screen under the target, stock's disc
+  (`LightDisc.qml`) above it, the same in the enrollment page, and writes
+  the frame it presented to `shown/<user>` (`FrameNote.qml`). The Pixels'
+  bridge leaves those fields out and nothing changes there.
+- **Left as before, on purpose**: the battery temperature stays at the
+  algorithm's 0 °C default (§7: the real one left captures too dark, but
+  that was measured with the flag bug above; §8.4 C3 tries it again). Not
+  done: the HAL's perf lock (no perfd here) and the CDSP path.
+
+### 8.3 Unknowns
+
+- How long after the shell's swap the frame reaches the panel; 20 ms is a
+  frame at 60 Hz with some margin.
+- What the TA does with screen state 2/3, which it never got before.
+- The TA's retry limit and thresholds (`gf.debug.dump_data` writes the
+  config dump; the images it also writes are biometric data and stay on
+  the phone).
+- Whether this panel uses the first or the second dim table.
+
+### 8.4 Runbook (each step needs the owner's yes)
+
+**C0, read-only (risk none).** `uname -r`; `pacman -Q omamobile-shell
+omamobile-device-hotdog`; hand copies under
+`/usr/share/omamobile/shell/plugins` (`pacman -Qkk omamobile-shell`);
+`systemctl status omamobile-fp-hotdog`; `cat /sys/class/drm/card*-DSI-1/dpms`
+and `/sys/class/backlight/*/brightness`. Stop if the shell has hand copies
+the new package would overwrite.
+
+**C1, goodix-fp with `ui_disappear` (one reboot; risk low).** Build the
+module from `wt-hotdog-fp-cycle` against the running kernel's output
+directory, install it under `/usr/lib/modules/$(uname -r)/updates/`,
+`depmod`, reboot. Expect: `cat /sys/module/goodix_fp/parameters/ev_ui_disappear`
+reads 7; unlock works as before (the old bridge never sends it). Stop if
+`/dev/goodix_fp` is missing or the unit fails. Rollback: remove the module
+from `updates/`, `depmod`, reboot. (A later `modules-push` refuses while it
+is there, as for any hand-installed module.)
+
+**C2, the new cycle (one reboot; risk medium).** Announce first: while the
+lock screen waits for a finger the panel is in HBM with a dim layer over
+it, so the screen looks the same but the panel runs at full brightness.
+Install `omamobile-device-hotdog` 0.1.29 and `omamobile-shell` 0.2.161
+(keep the old packages for the rollback), reboot. Then lock, and unlock 20
+times, each a plain touch. Expect in `journalctl -u omamobile-fp-hotdog`:
+`screen on`, then per touch `ui_ready N ms after the press` with N from
+the shell (no "no frame from the shell"), and `press ends`. Pass: at least
+18 of 20 unlock on the first touch, and the screen's brightness looks the
+same with the lock up as without. Stop: HBM left on after the lock goes
+(`echo 0 > /sys/class/backlight/*/device/hbm`, `systemctl stop
+omamobile-fp-hotdog`), a HAL error that repeats, or a dark or flashing
+screen. Rollback: `pacman -U` the old packages, reboot.
+
+**C3, the real battery temperature (one reboot; risk low).** Android
+passes it. `OMAMOBILE_FP_BATTERY_TEMP=1` in a drop-in for
+`omamobile-fp-hotdog.service`, reboot, enroll the finger again, 20
+unlocks. Keep whichever of C2 and C3 unlocks more often on the first touch.
+
+**C4, screen off (risk low).** With the screen off for 10 minutes: no
+`HAL error`, no `ui_ready` and no wakeups from the fingerprint IRQ in the
+journal; then the first unlock after the screen comes on works.
+
+### 8.5 Results (2026-11-29, `7.3.0-rc6-omamobile-crypt1-gf3a11a5f5062`)
+
+- **C0:** passed. `omamobile-shell` 0.2.160, `omamobile-device-hotdog`
+  0.1.28, no hand copies (every `omamobile.*` plugin a link into the
+  package, `pacman -Qkk` clean).
+- **C1:** passed. The running kernel's output directory is
+  `out-hotdog-merge` (its `goodix-fp.ko` matched the phone's by sha256),
+  not `out-hotdog-prtest2`. The module was built from that tree's own
+  `goodix-fp.c` with only the `ev_ui_disappear` parameter and its table
+  entry added: the copy in `ext-goodix-fp` also carries the PR branch's
+  `of_device_is_compatible()` check, which is a second change. `W=1`
+  clean. `ev_ui_disappear` reads 7; unlock worked on the old bridge as
+  before (four rejects, then a match).
+- **C2:** passed so far, 8 of 8 on the first touch (7 in a row, then the
+  C4 unlock); the rest of the 20 come from everyday use. Per press:
+  `ui_ready` 51-79 ms after the touch, always on the shell's presented
+  frame (no "no frame from the shell"), touch to match 258-384 ms, `press
+  ends` on every match. After the unlock `hbm` reads 0 and the state's
+  `dim` 0. No HAL error. The shell package's `check()` failed on the phone
+  under load in `test/keys.sh` (the delay-1 and overlapping power-key
+  cases); `keys.sh` alone passed twice on the phone and the whole suite
+  on the laptop (400 ok), so 0.2.161 was built with `--nocheck`.
+- **C3:** skipped: with 8 of 8 there is nothing for the real battery
+  temperature to improve, and it costs a reboot and an enrollment.
+- **C4:** passed. Screen off 13:09:08-13:18:07: the lock's authenticate
+  was cancelled after 30 s (`ERROR 5`), then nothing from the bridge or
+  the HAL; the goodix-fp IRQ fired twice in the whole boot. The first
+  unlock after the screen came on matched at the first touch (258 ms).
+- **Seen on the way:**
+  - "HBM off failed: Device or resource busy" at every screen-off: the
+    panel driver clears HBM at unprepare and refuses the write while
+    unprepared. Harmless; the bridge no longer writes it then (source and
+    `prebuilt/`, for the next package build).
+  - The HAL logs `fp_set_touch_irq_enable fail!` at every authenticate
+    start and end: it writes a touch-IRQ switch of stock's touchscreen
+    driver, which mainline doesn't have. Nothing waits on it.
+  - The CDSP (`domain 3`) errors at the HAL's start, as before.
+  - Five display bad boots in a row before C2 could run (CAMERA-NEXT §3,
+    "bad RAM boot"), described there.
+

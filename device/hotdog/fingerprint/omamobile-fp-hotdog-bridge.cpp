@@ -35,7 +35,9 @@
  *  - ENROLL: preEnroll() for a challenge, a hw_auth_token for it (see
  *    --hat-mode), enroll(hat, 0, 60), postEnroll() at the end;
  *  - AUTH: authenticate(0, 0); a rejected finger (onAuthenticated with
- *    fingerId 0) answers NOMATCH and cancels, as the Pixel bridge does;
+ *    fingerId 0) answers NOMATCH, and the HAL's authenticate keeps running
+ *    for the client's next AUTH, as Android's FingerprintService keeps it
+ *    (the cycle below);
  *  - LIST: enumerate(), collected until remaining reaches 0;
  *  - DELETE: remove(0, id);
  *  - CANCEL: cancel(); the HAL answers ERROR_CANCELED.
@@ -45,22 +47,44 @@
  * OnePlus HAL learns both from the kernel, as netlink events of
  * /dev/goodix_fp (stock: the touch driver and the display driver raised
  * them). Our kernel's goodix-fp driver sends them when its sysfs attribute
- * "notify" is written (touchdown, touchup, ui_ready, fb_black,
- * fb_unblack). So the bridge reads the touchscreen while a capture runs,
- * and for a finger inside the sensor circle:
+ * "notify" is written (touchdown 4, touchup 5, ui_ready 6, ui_disappear 7,
+ * fb_black 2, fb_unblack 3).
  *
- *   notify touchdown -> panel hbm 1 -> --hbm-settle-ms -> notify ui_ready
+ * The cycle is OxygenOS 10's on this phone, as read in the owner's image
+ * (FINGERPRINT-PLAN.md section 8): its SystemUI, display HAL, kernel and
+ * libgf_ud_hal.so.
  *
- * (--hbm-first 1: hbm, settle, touchdown, ui_ready), and on lift: notify
- * touchup, hbm 0. The panel's HBM is global, the whole panel's high
- * brightness (the stock "hbm-on-command-5"); the shell draws the bright
- * target from the ui-state file. VERIFY in the owner's HAL that it waits
- * for touchdown and ui_ready and in which order (FINGERPRINT-PLAN).
+ *  - While a capture is wanted (an AUTH or ENROLL, the screen on), the
+ *    panel stays in HBM ("hbm-on-command-5") and the shell draws a black
+ *    layer over the whole screen whose alpha follows the user's brightness
+ *    (--dim-table), so the screen looks as bright as before. Stock: its
+ *    dim layer and HBM_ON_5 for as long as fingerprint auth listens.
+ *  - A touch inside the touch area (--touch-area, a square around the
+ *    sensor: stock's 232 px window) is a press: touchdown (the touch
+ *    driver's event) and the pressed disc (the shell draws --disc-r,
+ *    --disc-rgb from the ui-state file's "lit"). When the shell says the
+ *    frame with the disc is out (--shown: it writes the ui-state "frame" it
+ *    presented), --ui-frame-ms later: ui_ready (stock's display driver sent
+ *    it at that frame). No fixed delay; --ui-wait-ms is the longest wait.
+ *  - The press ends (the disc goes, ui_disappear) on lift, on any result,
+ *    on a bad-capture hint (ACQUIRED partial, dirty, too fast...), on an
+ *    error, or when the HAL has not reported the finger down 1 s after the
+ *    press (stock SystemUI's press timeout). A finger left on the sensor
+ *    after that is not a new press until it lifts. touchup goes out when
+ *    the finger lifts.
+ *  - ui_disappear matters: the HAL clears its "finger ready" state only
+ *    then; without it every capture after the first started at touchdown,
+ *    before the disc was lit.
+ *  - A rejected finger keeps the HAL's authenticate running; the client's
+ *    next AUTH (within HOLD_MS) carries on with it. Five rejects in a row
+ *    answer LOCKOUT for 30 s (AOSP's timed lockout; the HAL has none).
+ *  - Screen off and on reach the HAL as fb_black and fb_unblack (stock: the
+ *    display's blank events); no press starts while the screen is off.
  *
- * HBM is never left on: the bridge turns it off at start, at every
- * operation's end, at a client's disconnect and at SIGTERM/SIGINT, and the
- * panel driver turns it off by itself 3 s after the last write (the bridge
- * refreshes it every 2 s while the finger stays).
+ * HBM is never left on: the bridge turns it off at start, when nothing
+ * listens any more, when the screen goes off, at a client's disconnect and
+ * at SIGTERM/SIGINT, and the panel driver turns it off by itself 3 s after
+ * the last write (the bridge refreshes it every 2 s).
  *
  * The hw_auth_token (--hat-mode), enroll()'s proof that the user just
  * confirmed their credential. On Android Gatekeeper signs it with the
@@ -84,9 +108,7 @@
  * the old one and cancels its operation). The socket is root-only.
  *
  * Sensor circle: x 720, y 2700, r 110 in panel pixels of 1440x3120 are
- * PLACEHOLDERS. HIDL 2.1 cannot tell where the sensor is. Measure it in the
- * plan's calibration step and pass --sensor X,Y,R; until then a finger may
- * miss the sensor while the bridge thinks it is on it.
+ * placeholders; the runner passes the measured one (--sensor X,Y,R).
  *
  * No HIDL in the end: OnePlus's android.hardware.biometrics.fingerprint@2.1-
  * service is only a wrapper around the legacy HAL module (its
@@ -214,17 +236,38 @@ static const char *notify_path = "/sys/omamobile/fp_notify";
 static const char *ui_state_path;	/* --ui-state: off unless given */
 static const char *inhibit_dir;		/* --inhibit: off unless given */
 #define INHIBIT_FRESH_S	15
-/* From the HBM write to a lit frame: the panel's command takes a frame or
- * two at 60 Hz (stock waits 12-16 ms inside the sequence). Tuned in the
- * plan. */
+static const char *shown_dir;		/* --shown: the shell's presented frames */
+/* the runner binds the user's backlight level and the panel's DPMS state */
+static const char *brightness_path = "/sys/omamobile/brightness";
+static const char *dpms_path = "/sys/omamobile/dpms";
+/* Only when HBM was off at the press (the screen just came on): from the
+ * HBM write to a lit frame. Normally HBM is on before any press. */
 static int hbm_settle_ms = 150;
-/* --hbm-first 1: HBM before touchdown */
-static bool hbm_first;
 /* --illuminate 0|1: the panel has no LHBM, so the shell must draw the
- * light under the finger (a white disc, omamobile.fingerprint); default on */
+ * light under the finger (omamobile.fingerprint); default on */
 static bool illuminate = true;
+/* The pressed disc: stock's fod_flash_icon, 272 px, warm white, its edge
+ * fading out over about 9 px */
+static int32_t disc_r = 136;
+static char disc_rgb[8] = "#ffffe6";
+/* Half the side of the touch area: stock's 232 x 232 window */
+static int32_t touch_half = 116;
+/* From the shell's presented frame to the panel; the longest wait for it */
+static int ui_frame_ms = 20;
+static int ui_wait_ms = 400;
+/* The dim layer's alpha (0-255) by backlight level (0-1023), linear in
+ * between; none: no dim layer */
+#define DIM_POINTS_MAX	32
+static int32_t dim_bl[DIM_POINTS_MAX], dim_alpha_at[DIM_POINTS_MAX];
+static int dim_points;
 /* The panel driver turns HBM off 3 s after the last write. */
 #define HBM_REFRESH_MS	2000
+/* stock SystemUI ends a press the HAL has not reported in this long */
+#define PRESS_TIMEOUT_MS	1000
+/* AOSP: the fifth reject in a row locks fingerprints out for LOCKOUT_MS */
+#define FAILS_LOCKOUT	5
+/* a rejected finger keeps authenticate running this long for the next AUTH */
+#define HOLD_MS		3000
 /* PLACEHOLDERS until the plan's calibration step (--sensor X,Y,R). */
 static int32_t sensor_x = 720, sensor_y = 2700, sensor_r = 110;
 static int32_t panel_w = 1440, panel_h = 3120;
@@ -674,10 +717,12 @@ static void reply(const char *format, ...)
 	}
 }
 
-/* --- the panel's HBM and the sensor driver's events --- */
+/* --- the panel's HBM, the screen and the sensor driver's events --- */
 
 static bool hbm_lit;
-static int64_t hbm_at;
+static int64_t hbm_at;		/* the last write */
+static int64_t hbm_since;	/* off -> on */
+static int64_t hbm_retry_at;	/* a refused write is not repeated before */
 
 static bool write_attr(const char *path, const char *value)
 {
@@ -695,14 +740,19 @@ static bool write_attr(const char *path, const char *value)
 static void hbm(bool on)
 {
 	bool ok = write_attr(hbm_path, on ? "1" : "0");
+	int64_t now = now_ms();
 
-	if (!ok && on)
+	if (!ok && on) {
 		say("HBM on refused (%s): %s: screen dark or the panel driver lacks hbm?",
 		    hbm_path, strerror(errno));
-	else if (!ok)
+		hbm_retry_at = now + HBM_REFRESH_MS;
+	} else if (!ok) {
 		say("HBM off failed (%s): %s", hbm_path, strerror(errno));
+	}
+	if (on && ok && !hbm_lit)
+		hbm_since = now;
 	hbm_lit = on && ok;
-	hbm_at = now_ms();
+	hbm_at = now;
 }
 
 static void notify(const char *event)
@@ -711,50 +761,180 @@ static void notify(const char *event)
 		say("goodix-fp notify %s: %s: %s", event, notify_path, strerror(errno));
 }
 
-/* --- the touchscreen --- */
-
-static int touch_fd = -1;
-static int32_t touch_x = -1, touch_y = -1, touch_slot, touch_tracking = -1;
-static int32_t ignored_tracking = -1;
-static bool sensor_contact;
-static bool finger;
-static int32_t touch_max_x, touch_max_y;
-
-static int32_t scale(int32_t v, int32_t max, int32_t panel)
+/* A small file's text; false if it cannot be read. */
+static bool read_small(int dirfd, const char *path, char *buf, size_t size)
 {
-	return max > 0 ? (int32_t)((int64_t)v * panel / (max + 1)) : v;
+	int fd = openat(dirfd, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	ssize_t n;
+
+	if (fd < 0)
+		return false;
+	n = read(fd, buf, size - 1);
+	close(fd);
+	if (n <= 0)
+		return false;
+	buf[n] = '\0';
+	return true;
+}
+
+/* The panel's DPMS state: 1 on, 0 off, -1 unknown (taken as on). */
+static int display_state(void)
+{
+	char buf[16];
+
+	if (!read_small(AT_FDCWD, dpms_path, buf, sizeof(buf)))
+		return -1;
+	return !strncmp(buf, "On", 2) ? 1 : 0;
+}
+
+/* The dim layer's alpha for the user's backlight level. */
+static int dim_for_brightness(void)
+{
+	char buf[16];
+	long level;
+
+	if (!dim_points || !read_small(AT_FDCWD, brightness_path, buf, sizeof(buf)))
+		return 0;
+	level = strtol(buf, NULL, 10);
+	if (level <= dim_bl[0])
+		return dim_alpha_at[0];
+	for (int i = 1; i < dim_points; i++) {
+		if (level <= dim_bl[i]) {
+			long b0 = dim_bl[i - 1], b1 = dim_bl[i];
+			long a0 = dim_alpha_at[i - 1], a1 = dim_alpha_at[i];
+
+			return (int)(a0 + (a1 - a0) * (level - b0) / (b1 - b0));
+		}
+	}
+	return dim_alpha_at[dim_points - 1];
+}
+
+/* "bl:alpha,bl:alpha,...", backlight levels rising, alphas 0-255 */
+static bool parse_dim_table(const char *v)
+{
+	dim_points = 0;
+	while (*v) {
+		int bl, alpha, used = 0;
+
+		if (dim_points == DIM_POINTS_MAX ||
+		    sscanf(v, "%d:%d%n", &bl, &alpha, &used) != 2 || used <= 0 ||
+		    alpha < 0 || alpha > 255 || bl < 0 ||
+		    (dim_points && bl <= dim_bl[dim_points - 1]))
+			return false;
+		dim_bl[dim_points] = bl;
+		dim_alpha_at[dim_points++] = alpha;
+		v += used;
+		if (*v == ',')
+			v++;
+		else if (*v)
+			return false;
+	}
+	return true;
+}
+
+/* The ui-state's "frame" counts its changes; the shell writes the newest
+ * frame it has presented into a file of its own in --shown. */
+static unsigned int frame;
+
+static unsigned int shell_frame(void)
+{
+	unsigned int best = 0;
+	struct dirent *entry;
+	DIR *dir;
+
+	if (!shown_dir || !ui_state_path)
+		return 0;
+	dir = opendir(shown_dir);
+	if (!dir)
+		return 0;
+	while ((entry = readdir(dir))) {
+		char buf[24];
+		unsigned long v;
+
+		if (entry->d_name[0] == '.' ||
+		    !read_small(dirfd(dir), entry->d_name, buf, sizeof(buf)))
+			continue;
+		v = strtoul(buf, NULL, 10);
+		/* a number from before this bridge started is no answer */
+		if (v > best && v <= frame)
+			best = (unsigned int)v;
+	}
+	closedir(dir);
+	return best;
+}
+
+/* A restarted bridge counts frames from 0 again: forget the old answers. */
+static void clean_shown(void)
+{
+	struct dirent *entry;
+	DIR *dir;
+
+	if (!shown_dir || !(dir = opendir(shown_dir)))
+		return;
+	while ((entry = readdir(dir)))
+		if (entry->d_name[0] != '.')
+			unlinkat(dirfd(dir), entry->d_name, 0);
+	closedir(dir);
+}
+
+/* --- operations: state --- */
+
+/* OP_HELD: a rejected finger ended the client's AUTH, and the HAL's
+ * authenticate goes on for the next one (FingerprintService's client stays
+ * on a reject). held_done: the HAL ended it itself (a match in the gap). */
+enum op { OP_NONE, OP_ENROLL, OP_AUTH, OP_HELD, OP_LIST, OP_DELETE };
+static enum op op;
+static bool op_ending;		/* cancel sent, waiting for the HAL's end */
+static bool ending_reply;	/* report the end as ERROR 5 (CANCEL asked) */
+static int64_t op_ending_since;
+static int32_t delete_id;
+static int64_t op_since;	/* LIST, DELETE: a HAL that never answers */
+#define OP_ANSWER_MS	3000
+static char pending[64];
+static char list[200];
+static size_t list_len;
+static int64_t held_since;
+static bool held_done;
+static char held_result[32];	/* a result in the gap, for the next AUTH */
+static int fails;		/* rejects in a row */
+static int64_t lockout_until;
+
+/* the client waits for a capture's result */
+static bool capturing(void)
+{
+	return (op == OP_ENROLL || op == OP_AUTH) && !op_ending;
+}
+
+/* the HAL captures: light and presses wanted */
+static bool listening(void)
+{
+	return (capturing() || (op == OP_HELD && !held_done)) && !op_ending;
 }
 
 static void publish(void);
 
-static void pointer(bool down)
+/* --- the touchscreen and the press --- */
+
+static int touch_fd = -1;
+static int32_t touch_x = -1, touch_y = -1, touch_slot, touch_tracking = -1;
+static int32_t seen_tracking = -1;	/* the last touch whose landing was judged */
+static int32_t ignored_tracking = -1;	/* a touch that is no press */
+static bool sensor_contact;
+static int32_t touch_max_x, touch_max_y;
+
+/* The press, as stock's touch driver and SystemUI made it */
+static bool tp_down;		/* touchdown sent, touchup not yet */
+static int32_t tp_tracking;
+static bool lit;		/* the disc is up: ui_disappear not sent yet */
+static bool ui_sent;		/* ui_ready sent for this press */
+static bool hal_down;		/* the HAL reported the finger down */
+static int64_t press_at, drawn_at;
+static unsigned int lit_frame;
+static int display_on = -1;	/* the last DPMS state seen */
+
+static int32_t scale(int32_t v, int32_t max, int32_t panel)
 {
-	if (down) {
-		reply("FINGER DOWN");
-		/* the shell draws the white disc from this (illuminate) before
-		 * the settle below ends and the HAL is told the frame is lit */
-		finger = true;
-		publish();
-		if (hbm_first) {
-			hbm(true);
-			if (hbm_lit)
-				usleep(hbm_settle_ms * 1000);
-			notify("touchdown");
-		} else {
-			notify("touchdown");
-			hbm(true);
-			if (hbm_lit)
-				usleep(hbm_settle_ms * 1000);
-		}
-		/* the frame above the sensor is lit (or HBM was refused: the
-		 * HAL then sees a dark finger and says so) */
-		notify("ui_ready");
-	} else {
-		notify("touchup");
-		hbm(false);
-		reply("FINGER UP");
-	}
-	finger = down;
+	return max > 0 ? (int32_t)((int64_t)v * panel / (max + 1)) : v;
 }
 
 /* As the Pixel bridge: the on-screen keyboard can cover the sensor. */
@@ -823,7 +1003,83 @@ static void touch_range(void)
 	    panel_w, panel_h);
 }
 
-static void touch_events(bool capturing)
+
+/* A finger landed in the touch area: stock's touch driver sent touchdown,
+ * and SystemUI showed the pressed disc on the same ACTION_DOWN. */
+static void press_start(void)
+{
+	tp_down = true;
+	tp_tracking = touch_tracking;
+	/* in a hold's gap no client action runs: the client hears nothing */
+	if (capturing())
+		reply("FINGER DOWN");
+	notify("touchdown");
+	lit = true;
+	ui_sent = false;
+	hal_down = false;
+	press_at = now_ms();
+	drawn_at = -1;
+	/* HBM is on before any press; not if the screen has just come on */
+	if (!hbm_lit && now_ms() >= hbm_retry_at)
+		hbm(true);
+	publish();
+	lit_frame = frame;
+}
+
+/* SystemUI's onFpEventCancel: the disc goes, the display driver said UI
+ * disappear. A finger still down is no new press until it lifts. */
+static void press_end(const char *why)
+{
+	if (!lit)
+		return;
+	lit = false;
+	say("press ends: %s (%lld ms)", why, (long long)(now_ms() - press_at));
+	notify("ui_disappear");
+	if (tp_down)
+		ignored_tracking = tp_tracking;
+	publish();
+}
+
+static void lift(void)
+{
+	notify("touchup");
+	tp_down = false;
+	if (lit) {
+		lit = false;
+		notify("ui_disappear");
+	}
+	if (capturing())
+		reply("FINGER UP");
+	publish();
+}
+
+/* Each step of a press that waits: ui_ready once the disc is on the panel,
+ * the press timeout. */
+static void press_update(void)
+{
+	int64_t now = now_ms();
+
+	if (lit && !ui_sent) {
+		bool shown, settled, late;
+
+		if (drawn_at < 0 && shell_frame() >= lit_frame && lit_frame)
+			drawn_at = now;
+		shown = drawn_at >= 0 && now - drawn_at >= ui_frame_ms;
+		/* HBM switched on by this press: give the panel its frames */
+		settled = !hbm_lit || hbm_since < press_at || now - hbm_since >= hbm_settle_ms;
+		late = now - press_at >= ui_wait_ms;
+		if ((shown && settled) || late) {
+			notify("ui_ready");
+			ui_sent = true;
+			say("ui_ready %lld ms after the press%s", (long long)(now - press_at),
+			    shown ? "" : ": no frame from the shell in time");
+		}
+	}
+	if (lit && !hal_down && now - press_at > PRESS_TIMEOUT_MS)
+		press_end("the HAL reported no finger down");
+}
+
+static void touch_events(void)
 {
 	struct input_event_ ev[32];
 	ssize_t n = read(touch_fd, ev, sizeof(ev));
@@ -844,62 +1100,66 @@ static void touch_events(bool capturing)
 			int64_t dx = scale(touch_x, touch_max_x, panel_w) - sensor_x;
 			int64_t dy = scale(touch_y, touch_max_y, panel_h) - sensor_y;
 			int64_t r = sensor_r * 3 / 2;
-			bool inside = dx * dx + dy * dy <= r * r;
-			bool on = capturing && touch_tracking >= 0 && inside;
+			bool inside = dx >= -touch_half && dx <= touch_half &&
+				      dy >= -touch_half && dy <= touch_half;
 
-			sensor_contact = touch_tracking >= 0 && (sensor_contact || inside);
-			if (on && touch_tracking == ignored_tracking)
-				on = false;
-			if (on && !finger && inhibited()) {
+			sensor_contact = touch_tracking >= 0 &&
+					 (sensor_contact || dx * dx + dy * dy <= r * r);
+			if (tp_down && touch_tracking != tp_tracking)
+				lift();
+			if (touch_tracking < 0 || touch_tracking == seen_tracking)
+				continue;
+			/* A new touch. As SystemUI's window: a press only when it
+			 * lands in the area while a capture is wanted; one that
+			 * lands outside, or before, stays no press until it
+			 * lifts. */
+			seen_tracking = touch_tracking;
+			if (!listening() || !inside || display_on == 0) {
+				ignored_tracking = touch_tracking;
+				continue;
+			}
+			if (inhibited()) {
 				say("touch on the sensor ignored: the on-screen keyboard is up");
 				ignored_tracking = touch_tracking;
-				on = false;
+				continue;
 			}
-			if (on != finger)
-				pointer(on);
+			press_start();
 		}
 	}
 }
 
-/* --- operations --- */
+/* --- the ui-state, the light, operations --- */
 
-enum op { OP_NONE, OP_ENROLL, OP_AUTH, OP_LIST, OP_DELETE };
-static enum op op;
-static bool op_ending;		/* cancel sent, waiting for the HAL's end */
-static bool ending_reply;	/* report the end as ERROR 5 (CANCEL asked) */
-static int64_t op_ending_since;
-static int32_t delete_id;
-static int64_t op_since;	/* LIST, DELETE: a HAL that never answers */
-#define OP_ANSWER_MS	3000
-static char pending[64];
-static char list[200];
-static size_t list_len;
+/* The desktop's view, as the Pixel bridge writes it, and the hotdog's
+ * light: "lit" (the pressed disc), "disc" and "disc_rgb" (its radius in
+ * panel pixels and colour), "dim" (the dim layer's alpha) and "frame". */
+static int dim_alpha;
 
-static bool capturing(void)
-{
-	return (op == OP_ENROLL || op == OP_AUTH) && !op_ending;
-}
-
-/* The desktop's view, as the Pixel bridge writes it. */
 static void publish(void)
 {
-	static char last[400];
-	char line[400], tmp[400];
-	const char *what = !capturing() ? "idle" : op == OP_ENROLL ? "enroll" : "auth";
+	static char last[480];
+	char body[480], line[512], tmp[400];
+	const char *what = capturing() ? (op == OP_ENROLL ? "enroll" : "auth")
+			 : listening() ? "auth" : "idle";
 	int fd, n;
 	bool ok;
 
 	if (!ui_state_path)
 		return;
-	n = snprintf(line, sizeof(line),
-		     "{\"op\":\"%s\",\"finger\":%s,\"x\":%d,\"y\":%d,\"r\":%d,"
+	n = snprintf(body, sizeof(body),
+		     "\"op\":\"%s\",\"finger\":%s,\"x\":%d,\"y\":%d,\"r\":%d,"
 		     "\"w\":%d,\"h\":%d,\"seq\":%u,\"acquired\":%d,\"remaining\":%d,"
-		     "\"error\":%d,\"last\":\"%s\",\"contact\":%s,\"illuminate\":%s}\n",
-		     what, finger && capturing() ? "true" : "false",
+		     "\"error\":%d,\"last\":\"%s\",\"contact\":%s,\"illuminate\":%s,"
+		     "\"lit\":%s,\"disc\":%d,\"disc_rgb\":\"%s\",\"dim\":%d",
+		     what, tp_down && listening() ? "true" : "false",
 		     sensor_x, sensor_y, sensor_r, panel_w, panel_h,
 		     ui_seq, ui_acquired, ui_remaining, ui_error, ui_last,
-		     sensor_contact ? "true" : "false", illuminate ? "true" : "false");
-	if (n < 0 || n >= (int)sizeof(line) || !strcmp(line, last))
+		     sensor_contact ? "true" : "false", illuminate ? "true" : "false",
+		     lit && illuminate ? "true" : "false", disc_r, disc_rgb, dim_alpha);
+	if (n < 0 || n >= (int)sizeof(body) || !strcmp(body, last))
+		return;
+	n = snprintf(line, sizeof(line), "{%s,\"frame\":%u}\n", body, frame + 1);
+	if (n < 0 || n >= (int)sizeof(line))
 		return;
 	snprintf(tmp, sizeof(tmp), "%s.new", ui_state_path);
 	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -910,28 +1170,87 @@ static void publish(void)
 	}
 	ok = !fchmod(fd, 0644) && write(fd, line, n) == n;
 	ok = !close(fd) && ok;
-	if (ok && !rename(tmp, ui_state_path))
-		strcpy(last, line);
-	else
+	if (ok && !rename(tmp, ui_state_path)) {
+		strcpy(last, body);
+		frame++;
+	} else {
 		unlink(tmp);
+	}
+}
+
+/* Stock: HBM and the dim layer for as long as a capture is wanted with the
+ * screen on; the screen's state to the HAL as it changes. */
+static int64_t dim_wait_since = -1;
+static unsigned int dim_frame;
+
+static void light_update(void)
+{
+	int64_t now = now_ms();
+	int state = display_state();
+	int alpha;
+
+	if (state != display_on) {
+		if (state == 0)
+			notify("fb_black");
+		else
+			notify("fb_unblack");
+		say("screen %s", state == 0 ? "off" : state == 1 ? "on" : "state unknown (taken as on)");
+		display_on = state;
+		if (state == 0 && lit)
+			press_end("screen off");
+	}
+	/* no press can start while the on-screen keyboard covers the sensor
+	 * (and the shell hides its layer, the dim one with it) */
+	if (!listening() || display_on == 0 || inhibited()) {
+		/* a panel that powered off dropped HBM itself and refuses the
+		 * write (EBUSY) */
+		if (hbm_lit && display_on == 0)
+			hbm_lit = false;
+		else if (hbm_lit)
+			hbm(false);
+		dim_alpha = 0;
+		dim_wait_since = -1;
+		return;
+	}
+	alpha = dim_for_brightness();
+	if (alpha != dim_alpha) {
+		dim_alpha = alpha;
+		publish();
+		if (!hbm_lit) {
+			dim_frame = frame;
+			dim_wait_since = now;
+		}
+	}
+	if (!hbm_lit) {
+		if (now < hbm_retry_at)
+			return;
+		/* the dim layer first, so the screen does not flash */
+		if (dim_wait_since >= 0 && shell_frame() < dim_frame &&
+		    now - dim_wait_since < ui_wait_ms)
+			return;
+		dim_wait_since = -1;
+		hbm(true);
+	} else if (now - hbm_at > HBM_REFRESH_MS) {
+		hbm(true);
+	}
 }
 
 static void op_done(void)
 {
-	if (finger)
-		pointer(false);
-	if (hbm_lit)
-		hbm(false);
+	if (lit)
+		press_end("the operation ended");
 	if (op == OP_ENROLL)
 		request_ok(hal->post_enroll(hal), "postEnroll");	/* the challenge is single-use */
 	op = OP_NONE;
 	op_ending = false;
 	ending_reply = false;
+	held_done = false;
+	held_result[0] = '\0';
 }
 
 static void end_capture(bool report)
 {
-	if (op != OP_ENROLL && op != OP_AUTH)
+	if (op != OP_ENROLL && op != OP_AUTH && op != OP_HELD)
 		return;
 	ending_reply = ending_reply || report;
 	if (op_ending)
@@ -939,6 +1258,42 @@ static void end_capture(bool report)
 	request_ok(hal->cancel(hal), "cancel");
 	op_ending = true;
 	op_ending_since = now_ms();
+	if (lit)
+		press_end("canceled");
+}
+
+/* The held authenticate is not wanted any more. */
+static void drop_hold(void)
+{
+	if (op != OP_HELD || op_ending)
+		return;
+	if (held_result[0])
+		say("dropping a result nobody asked for: %s", held_result);
+	if (held_done)
+		op_done();
+	else
+		end_capture(false);
+}
+
+/* A reject: the fifth in a row locks out (AOSP), else the hold. */
+static void rejected(void)
+{
+	press_end("rejected");
+	if (++fails >= FAILS_LOCKOUT) {
+		lockout_until = now_ms() + LOCKOUT_MS;
+		say("%d rejects in a row: fingerprints locked out for %d s", fails,
+		    LOCKOUT_MS / 1000);
+		if (op == OP_AUTH)
+			reply("LOCKOUT %d", LOCKOUT_MS);
+		end_capture(false);
+		return;
+	}
+	if (op == OP_AUTH)
+		reply("NOMATCH");
+	else
+		strcpy(held_result, "NOMATCH");
+	op = OP_HELD;
+	held_since = now_ms();
 }
 
 static void start_enroll(void)
@@ -960,6 +1315,39 @@ static void start_enroll(void)
 
 static void start_auth(void)
 {
+	if (lockout_until) {
+		int64_t left = lockout_until - now_ms();
+
+		if (left > 0) {
+			reply("LOCKOUT %lld", (long long)left);
+			return;
+		}
+		lockout_until = 0;
+		fails = 0;
+	}
+	if (op == OP_HELD) {
+		/* the HAL's authenticate is still running; a result that came in
+		 * the gap is this AUTH's */
+		if (!strcmp(held_result, "NOMATCH")) {
+			held_result[0] = '\0';
+			held_since = now_ms();
+			reply("FINGER NEEDED");
+			reply("NOMATCH");
+			return;
+		}
+		if (!strncmp(held_result, "MATCH ", 6)) {
+			char line[sizeof(held_result)];
+
+			strcpy(line, held_result);
+			reply("FINGER NEEDED");
+			reply("%s", line);
+			op_done();
+			return;
+		}
+		op = OP_AUTH;
+		reply("FINGER NEEDED");
+		return;
+	}
 	/* operationId 0: an unlock, no crypto operation */
 	if (!request_ok(hal->authenticate(hal, 0, 0), "authenticate")) {
 		reply("ERROR %d", ERR_UNABLE_TO_PROCESS);
@@ -976,11 +1364,31 @@ static void command(const char *line)
 	say("<- %s", line);
 	if (!strcmp(line, "CANCEL")) {
 		pending[0] = '\0';
-		if (op == OP_ENROLL || op == OP_AUTH)
+		if (op == OP_ENROLL || op == OP_AUTH) {
 			end_capture(true);
-		else if (op == OP_NONE)
+		} else if (op == OP_HELD) {
+			/* no AUTH of the client's runs: answer now, end the hold */
+			drop_hold();
 			reply("ERROR %d", ERR_CANCELED);
+		} else if (op == OP_NONE) {
+			reply("ERROR %d", ERR_CANCELED);
+		}
 		return;
+	}
+	if (op == OP_HELD && !op_ending) {
+		if (!strcmp(line, "AUTH")) {
+			start_auth();
+			return;
+		}
+		/* anything else: the held authenticate ends first */
+		if (held_done) {
+			op_done();
+		} else {
+			if (strlen(line) < sizeof(pending))
+				strcpy(pending, line);
+			drop_hold();
+			return;
+		}
 	}
 	if (op != OP_NONE) {
 		if (op_ending && strlen(line) < sizeof(pending)) {
@@ -1029,12 +1437,20 @@ static void hal_event(const struct event &e)
 {
 	switch (e.code) {
 	case EV_ACQUIRED:
+		/* vendor 0: the HAL saw the finger down (1: up); GOOD goes on to
+		 * the result; any other hint is a bad capture, which ends the
+		 * press on stock (SystemUI's onFpEventCancel) */
+		if (e.a == 7 && e.b == 0)
+			hal_down = true;
+		else if (e.a >= 2 && e.a <= 6)
+			press_end("a bad capture");
 		if (capturing())
 			reply("ACQUIRED %d %d", e.a, e.b);
 		return;
 	case EV_ENROLL:
 		if (op != OP_ENROLL)
 			return;
+		press_end("a sample was taken");
 		reply("PROGRESS %d %d", e.a, e.b);
 		if (e.b == 0) {
 			reply("ENROLLED %d", e.a);
@@ -1042,13 +1458,26 @@ static void hal_event(const struct event &e)
 		}
 		return;
 	case EV_AUTHENTICATED:
-		if (op != OP_AUTH)
+		if (op != OP_AUTH && op != OP_HELD)
 			return;
 		if (e.a == 0) {
-			/* rejected; the HAL keeps capturing, the client decides */
+			/* rejected; the HAL's authenticate goes on */
+			if (!op_ending)
+				rejected();
+			return;
+		}
+		fails = 0;
+		lockout_until = 0;
+		if (op == OP_HELD) {
+			/* a match in the gap: the next AUTH gets it; the HAL has
+			 * ended its authenticate itself */
 			if (!op_ending) {
-				reply("NOMATCH");
-				end_capture(false);
+				press_end("matched");
+				snprintf(held_result, sizeof(held_result), "MATCH %d", e.a);
+				held_done = true;
+				held_since = now_ms();
+			} else {
+				op_done();
 			}
 			return;
 		}
@@ -1069,8 +1498,16 @@ static void hal_event(const struct event &e)
 		 * the in-screen fingerprint code on Android ignores it
 		 * (LineageOS's OnePlus FingerprintInscreen::handleError). Pass it
 		 * on as a "try again" hint, not as the operation's end. */
-		if (e.a == ERR_VENDOR && e.b == 6 && (op == OP_ENROLL || op == OP_AUTH) && !op_ending) {
-			reply("ACQUIRED 2 0");	/* AIDL INSUFFICIENT */
+		if (e.a == ERR_VENDOR && e.b == 6 &&
+		    (op == OP_ENROLL || op == OP_AUTH || op == OP_HELD) && !op_ending) {
+			press_end("one bad capture");
+			if (op != OP_HELD)
+				reply("ACQUIRED 2 0");	/* AIDL INSUFFICIENT */
+			return;
+		}
+		if (op == OP_HELD && !op_ending) {
+			/* the held authenticate ended; no client action to tell */
+			op_done();
 			return;
 		}
 		if (e.a < 0) {	/* ERROR_LOCKOUT */
@@ -1125,8 +1562,11 @@ static void new_client(void)
 	if (client_fd >= 0) {
 		say("new client: dropping the old one");
 		close(client_fd);
-		end_capture(false);
 		pending[0] = '\0';
+		if (op == OP_HELD)
+			drop_hold();
+		else
+			end_capture(false);
 	}
 	client_fd = fd;
 	client_used = 0;
@@ -1143,7 +1583,10 @@ static void client_input(void)
 		close(client_fd);
 		client_fd = -1;
 		pending[0] = '\0';
-		end_capture(false);
+		if (op == OP_HELD)
+			drop_hold();
+		else
+			end_capture(false);
 		if (hbm_lit)
 			hbm(false);
 		return;
@@ -1198,8 +1641,10 @@ static void on_signal(int sig)
 static void usage(void)
 {
 	say("usage: omamobile-fp-hotdog-bridge [--socket PATH] [--state DIR] [--touch EVDEV]\n"
-	    "         [--hbm PATH] [--notify PATH] [--hbm-settle-ms MS] [--hbm-first 0|1] [--illuminate 0|1]\n"
-	    "         [--ui-state PATH] [--inhibit DIR] [--panel WxH] [--sensor X,Y,R]\n"
+	    "         [--hbm PATH] [--notify PATH] [--hbm-settle-ms MS] [--illuminate 0|1]\n"
+	    "         [--ui-state PATH] [--inhibit DIR] [--shown DIR] [--panel WxH] [--sensor X,Y,R]\n"
+	    "         [--brightness PATH] [--dpms PATH] [--dim-table BL:A,...] [--disc-r PX]\n"
+	    "         [--disc-rgb #RRGGBB] [--touch-area HALF] [--ui-frame-ms MS] [--ui-wait-ms MS]\n"
 	    "         [--hat-mode gatekeeper|zero] [--enroll-timeout S] [--module SO]");
 	exit(2);
 }
@@ -1224,7 +1669,37 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--hbm-settle-ms"))
 			hbm_settle_ms = atoi(v);
 		else if (!strcmp(argv[i], "--hbm-first"))
-			hbm_first = atoi(v) != 0;
+			say("--hbm-first: no longer used (HBM is on before any press)");
+		else if (!strcmp(argv[i], "--shown"))
+			shown_dir = v;
+		else if (!strcmp(argv[i], "--brightness"))
+			brightness_path = v;
+		else if (!strcmp(argv[i], "--dpms"))
+			dpms_path = v;
+		else if (!strcmp(argv[i], "--dim-table")) {
+			if (!parse_dim_table(v))
+				usage();
+		} else if (!strcmp(argv[i], "--disc-r")) {
+			disc_r = atoi(v);
+			if (disc_r < 10 || disc_r > 400)
+				usage();
+		} else if (!strcmp(argv[i], "--disc-rgb")) {
+			if (strlen(v) != 7 || v[0] != '#' || strspn(v + 1, "0123456789abcdefABCDEF") != 6)
+				usage();
+			strcpy(disc_rgb, v);
+		} else if (!strcmp(argv[i], "--touch-area")) {
+			touch_half = atoi(v);
+			if (touch_half < 10 || touch_half > 600)
+				usage();
+		} else if (!strcmp(argv[i], "--ui-frame-ms")) {
+			ui_frame_ms = atoi(v);
+			if (ui_frame_ms < 0 || ui_frame_ms > 200)
+				usage();
+		} else if (!strcmp(argv[i], "--ui-wait-ms")) {
+			ui_wait_ms = atoi(v);
+			if (ui_wait_ms < 0 || ui_wait_ms > 490)
+				usage();
+		}
 		else if (!strcmp(argv[i], "--illuminate"))
 			illuminate = atoi(v) != 0;
 		else if (!strcmp(argv[i], "--ui-state"))
@@ -1264,6 +1739,7 @@ int main(int argc, char **argv)
 
 	/* a bridge that died with the panel lit leaves no HBM behind */
 	hbm(false);
+	clean_shown();
 
 	if (pipe2(events, O_CLOEXEC)) {
 		say("pipe: %s", strerror(errno));
@@ -1303,21 +1779,29 @@ int main(int argc, char **argv)
 		};
 		struct event e;
 
-		if (poll(fds, 4, 500) < 0 && errno != EINTR)
+		/* short waits while a press waits for its frame, and while the
+		 * light follows the screen and the brightness */
+		int wait_ms = lit && !ui_sent ? 2 : listening() || lit ? 50 : 500;
+
+		if (poll(fds, 4, wait_ms) < 0 && errno != EINTR)
 			break;
 		if (quit)
 			break;
 		if (fds[0].revents & POLLIN && read(events[0], &e, sizeof(e)) == sizeof(e))
 			hal_event(e);
 		if (fds[3].revents & POLLIN)
-			touch_events(capturing());
+			touch_events();
 		if (fds[1].revents & POLLIN)
 			new_client();
 		if (client_fd >= 0 && fds[2].revents & (POLLIN | POLLHUP | POLLERR))
 			client_input();
-		/* the finger still down: keep HBM past the panel's 3 s cap */
-		if (finger && hbm_lit && now_ms() - hbm_at > HBM_REFRESH_MS)
-			hbm(true);
+		light_update();
+		press_update();
+		/* a reject's hold the client did not take up */
+		if (op == OP_HELD && !op_ending && now_ms() - held_since > HOLD_MS) {
+			say("no AUTH after the last result: the held authenticate ends");
+			drop_hold();
+		}
 		/* a LIST or DELETE the HAL never answered (some 2.1 HALs send
 		 * no onEnumerate at all for an empty group) */
 		if ((op == OP_LIST || op == OP_DELETE) && now_ms() - op_since > OP_ANSWER_MS) {
@@ -1344,10 +1828,12 @@ int main(int argc, char **argv)
 		publish();
 	}
 	say("stopping");
-	if (op == OP_ENROLL || op == OP_AUTH)
+	if (op == OP_ENROLL || op == OP_AUTH || (op == OP_HELD && !held_done))
 		(void)hal->cancel(hal);
-	if (finger)
+	if (tp_down)
 		notify("touchup");
+	if (lit)
+		notify("ui_disappear");
 	hbm(false);
 	if (ui_state_path)
 		unlink(ui_state_path);
