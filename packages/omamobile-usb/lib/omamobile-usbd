@@ -172,10 +172,12 @@ stop_mtp() {
 
 # The owner's media folders (the XDG user dirs that exist, inside the home),
 # one per line, each a storage: never the whole home, whose dotfiles hold keys
-# and config. A name the unit's drop-in or umtprd's configuration can't carry
-# as it is (a quote, a backslash, a colon, a percent sign) is left out.
+# and config, and never a folder in a hidden one (a user dir set to
+# $HOME/.local/..., or reached through a link to one). A name the unit's
+# drop-in or umtprd's configuration can't carry as it is (a quote, a
+# backslash, a colon, a percent sign) is left out.
 storage_dirs() {
-  local home=$1 key dir f=$1/.config/user-dirs.dirs
+  local home=$1 key dir real f=$1/.config/user-dirs.dirs
   local -A xdg=([DOCUMENTS]=Documents [DOWNLOAD]=Downloads [MUSIC]=Music [PICTURES]=Pictures [VIDEOS]=Videos)
   if [[ -r $f ]]; then
     while IFS='=' read -r key dir; do
@@ -189,7 +191,9 @@ storage_dirs() {
     dir=$home/${xdg[$key]}
     [[ -d $dir && ! -L $dir ]] || continue
     [[ $dir == *[\"\\:%]* || $dir == *$'\n'* ]] && { log "MTP: $dir left out (a character the unit can't carry)"; continue; }
-    [[ $(realpath -e -- "$dir" 2>/dev/null) == "$home"/* ]] || continue
+    real=$(realpath -e -- "$dir" 2>/dev/null)
+    [[ $real == "$home"/* ]] || continue
+    [[ /${dir#"$home"/} == */.* || /${real#"$home"/} == */.* ]] && { log "MTP: $dir left out (a hidden folder)"; continue; }
     echo "$dir"
   done
 }

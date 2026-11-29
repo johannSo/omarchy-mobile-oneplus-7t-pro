@@ -86,10 +86,10 @@ daemon would then see a plug only at its 30 s look.
 
 ```sh
 # the three built packages: umtp-responder and omamobile-usb (aarch64), omamobile-omarchy (any)
-for f in umtp-responder-1.8.1-1-aarch64 omamobile-usb-0.1.0-1-aarch64 omamobile-omarchy-0.1.67-1-any; do
+for f in umtp-responder-1.8.1-2-aarch64 omamobile-usb-0.1.5-1-aarch64 omamobile-omarchy-0.1.67-1-any; do
   tools/phone-ssh "cat > /var/tmp/$f.pkg.tar.zst" < "<build dir>/$f.pkg.tar.zst"
 done
-tools/phone-ssh 'pacman -U --noconfirm /var/tmp/{umtp-responder-1.8.1-1-aarch64,omamobile-usb-0.1.0-1-aarch64,omamobile-omarchy-0.1.67-1-any}.pkg.tar.zst'
+tools/phone-ssh 'pacman -U --noconfirm /var/tmp/{umtp-responder-1.8.1-2-aarch64,omamobile-usb-0.1.5-1-aarch64,omamobile-omarchy-0.1.67-1-any}.pkg.tar.zst'
 tools/phone-ssh 'omamobile-omarchy-patches status | tail -3'
 # announce: the shell restarts
 tools/phone-ssh 'systemd-run --machine=<user>@.host --user -q omarchy-restart-shell'

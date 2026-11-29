@@ -43,9 +43,10 @@ fi
 pass "install stages the daemon, the CLI, the prompt, the units and their wants links"
 
 # ---------------------------------------------------------------- fakes
-f=$t/f; mkdir -p "$f/bin" "$f/home/Pictures" "$f/home/Documents" "$f/home/.ssh" "$f/home/.config" "$f/run"
+f=$t/f; mkdir -p "$f/bin" "$f/home/Pictures" "$f/home/Documents" "$f/home/.ssh" "$f/home/.config" "$f/run" "$f/home/.local/dl"
 ln -s /etc "$f/home/Music"          # a symlink out of the home: never shared
-printf 'XDG_PICTURES_DIR="$HOME/Pictures"\nXDG_DOCUMENTS_DIR="$HOME/Documents"\nXDG_MUSIC_DIR="$HOME/Music"\n' > "$f/home/.config/user-dirs.dirs"
+ln -s .local "$f/home/media"        # a user dir reached through a link to a hidden folder: never shared
+printf 'XDG_PICTURES_DIR="$HOME/Pictures"\nXDG_DOCUMENTS_DIR="$HOME/Documents"\nXDG_MUSIC_DIR="$HOME/Music"\nXDG_DOWNLOAD_DIR="$HOME/.local/dl"\nXDG_VIDEOS_DIR="$HOME/media/dl"\n' > "$f/home/.config/user-dirs.dirs"
 G=$f/gadget
 mkdir -p "$G/configs/c.1/strings/0x409" "$G/strings/0x409" "$G/functions/ncm.usb0" "$G/functions/acm.GS0" "$f/udc/a600000.usb"
 echo "NCM + ACM" > "$G/configs/c.1/strings/0x409/configuration"
@@ -158,14 +159,15 @@ grep -qx "start omamobile-usb-mtp@owner.service" "$f/ops" || fail "umtprd starte
 m=$f/run/umtprd.conf
 grep -qxF "storage \"$f/home/Pictures\" \"Pictures\" \"rw\"" "$m" && grep -qxF "storage \"$f/home/Documents\" \"Documents\" \"rw\"" "$m" \
   || fail "the media folders are shared"
-grep -q "Music\|\.ssh\|storage \"$f/home\" " "$m" && fail "never the home, its dotfiles or a folder that leads out of it"
+grep -q "Music\|\.ssh\|\.local\|/dl\"\|storage \"$f/home\" " "$m" && fail "never the home, its dotfiles or a folder that leads out of it"
+grep -q "$f/home/.local/dl left out (a hidden folder)" "$f/log" && grep -q "$f/home/media/dl left out (a hidden folder)" "$f/log" || fail "a user dir in a hidden folder is left out, with a log line"
 grep -qxF "usb_dev_path \"$f/run/ffs/ep0\"" "$m" && grep -qxF 'show_hidden_files 0x0' "$m" && grep -qxF 'product "OnePlus 7T Pro"' "$m" \
   || fail "umtprd's configuration"
 dropin=$f/units/omamobile-usb-mtp@owner.service.d/50-storages.conf
 [[ $(grep '^BindPaths=' "$dropin" | sort) == "$(printf 'BindPaths="%s"\nBindPaths="%s"' "$f/home/Documents" "$f/home/Pictures")" ]] \
   && grep -qx '\[Service\]' "$dropin" || fail "the unit's drop-in binds exactly the shared folders ($(cat "$dropin" 2>/dev/null))"
-grep -q '\.ssh\|Music\|BindPaths=.*/home"$' "$dropin" && fail "the drop-in binds nothing else of the home"
-grep -n "daemon-reload\|^start" "$f/ops" | head -2 | tr '\n' ' ' | grep -q '^[0-9]*:daemon-reload [0-9]*:start' \
+grep -q '\.ssh\|\.local\|/dl"\|Music\|BindPaths=.*/home"$' "$dropin" && fail "the drop-in binds nothing else of the home"
+grep -n "daemon-reload\|^start" "$f/ops" | sed -n '1,2p' | tr '\n' ' ' | grep -c '^[0-9]*:daemon-reload [0-9]*:start' >/dev/null \
   || fail "systemd reloads the drop-in before umtprd starts ($(cat "$f/ops"))"
 pass "file transfer: FunctionFS for the user, umtprd as the user, only the media folders, bound into an empty home"
 
