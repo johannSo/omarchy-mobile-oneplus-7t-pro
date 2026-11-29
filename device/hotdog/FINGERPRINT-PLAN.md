@@ -5,8 +5,8 @@
 8 of 8 unlocks on the first touch, about 260-380 ms from touch to match,
 where the cycle of 2026-11-04 needed about five touches. The goodix-fp
 `ui_disappear` change runs as a module in `updates/` until a kernel
-carries it (`omamobile-hotdog-fp-cycle`,
-`~/omamobile-kernel/wt-hotdog-fp-cycle`); `omamobile-device-hotdog` 0.1.29,
+carries it (the fork's `omamobile-hotdog-pr/04-fingerprint`,
+`0dddf43fac33`); `omamobile-device-hotdog` 0.1.29,
 `omamobile-shell` 0.2.161.
 
 **Status (2026-11-28): the capture cycle rewritten to be OxygenOS 10's**
@@ -565,7 +565,7 @@ resources):
 
 ### 8.2 What changed
 
-- **goodix-fp** (kernel, `omamobile-hotdog-fp-cycle`): the notify word
+- **goodix-fp** (kernel, `omamobile-hotdog-pr/04-fingerprint`): the notify word
   `ui_disappear`, netlink 7. A module (`CONFIG_GOODIX_FP=m`).
 - **The bridge** (`fingerprint/omamobile-fp-hotdog-bridge.cpp`), its header
   has the whole cycle:
