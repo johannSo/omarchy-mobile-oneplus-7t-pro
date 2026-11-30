@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: MIT
+# The phone's cameras inside Waydroid: one v4l2loopback device per camera,
+# fed from libcamera only while an Android app streams from it
+# (omamobile-waydroid-camera; device/hotdog/WAYDROID-CAMERA-PLAN.md). Pulled
+# in by waydroid-container.service and stopped with it. It runs only where
+# the device package ships a camera list and the owner turned it on
+# ("omamobile-waydroid camera on"), so on every other phone nothing changes.
+[Unit]
+Description=Phone cameras for Waydroid
+ConditionPathExists=/etc/omamobile/waydroid-camera-enable
+ConditionPathExists=|/usr/share/omamobile/waydroid/cameras.conf
+ConditionPathExists=|/etc/omamobile/waydroid-cameras.conf
+After=systemd-modules-load.service systemd-udevd.service
+# Android's camera provider looks for /dev/video* once, when it starts, so
+# the devices must exist and hold their format before the container starts
+Before=waydroid-container.service
+PartOf=waydroid-container.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/lib/omamobile-waydroid/omamobile-waydroid-camera run
+TimeoutStartSec=45s
+TimeoutStopSec=15s
+Restart=no
+# The software ISP runs on the GPU: give Mesa a shader cache it may write
+CacheDirectory=omamobile-waydroid-camera
+Environment=MESA_SHADER_CACHE_DIR=/var/cache/omamobile-waydroid-camera
+Environment=XDG_CACHE_HOME=/var/cache/omamobile-waydroid-camera
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+# StateDirectory= makes /var/lib/omamobile-waydroid writable (the LXC include)
+ReadWritePaths=-/var/lib/waydroid/overlay
+StateDirectory=omamobile-waydroid
+StateDirectoryMode=0755
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictRealtime=yes
+LockPersonality=yes

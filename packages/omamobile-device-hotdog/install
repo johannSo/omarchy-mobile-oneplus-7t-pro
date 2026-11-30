@@ -45,6 +45,9 @@ install -Dm644 gnss/qmi-loc.conf "$destination/usr/share/omamobile/gnss/qmi-loc.
 # off at the ear in calls (the touchscreen's proximity switch)
 install -Dm644 /dev/null "$destination/usr/share/omamobile/mobile-network-modemmanager"
 install -Dm644 /dev/null "$destination/usr/share/omamobile/call-proximity"
+# The cameras for Android in Waydroid (omamobile-waydroid-camera reads the
+# list; it runs only after "omamobile-waydroid camera on")
+install -Dm644 waydroid/cameras.conf "$destination/usr/share/omamobile/waydroid/cameras.conf"
 install -Dm644 geoclue/92-omamobile-hotdog.conf "$destination/etc/geoclue/conf.d/92-omamobile-hotdog.conf"
 # Fingerprint (device/hotdog/FINGERPRINT-PLAN.md): the runner, its property
 # file and the bionic programs built on the computer with the NDK

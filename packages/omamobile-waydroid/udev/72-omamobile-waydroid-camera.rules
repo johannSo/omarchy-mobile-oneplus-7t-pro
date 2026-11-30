@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+# Android's camera devices in Waydroid (omamobile-waydroid-camera): the
+# v4l2loopback devices it makes, named "Omamobile Waydroid <camera>", belong
+# to root and Android's camera group (AID_CAMERA, gid 1006: Waydroid's
+# container is privileged, so its ids are the host's), and the seat's user
+# gets no ACL on them (70-uaccess.rules tags every video4linux device for
+# it; 73-seat-late.rules applies the tag, so this runs between them). The
+# phone's own camera nodes are not touched.
+SUBSYSTEM=="video4linux", ATTR{name}=="Omamobile Waydroid *", GROUP="1006", MODE="0660", TAG-="uaccess"

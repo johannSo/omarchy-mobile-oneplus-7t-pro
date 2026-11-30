@@ -10,7 +10,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 for f in bin/omamobile-waydroid lib/omamobile-waydroid-check install omamobile-waydroid.install etc/omamobile/waydroid.conf; do
   bash -n "$f" || fail "syntax: $f"
 done
-for f in lib/omamobile-waydroid-harden lib/omamobile-waydroid-mesa; do
+for f in lib/omamobile-waydroid-harden lib/omamobile-waydroid-mesa lib/omamobile-waydroid-camera lib/omamobile-waydroid-camera-hal; do
   python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$f" || fail "python: $f"
 done
 
@@ -22,6 +22,8 @@ for f in usr/bin/omamobile-waydroid usr/lib/omamobile-waydroid/omamobile-waydroi
          usr/lib/omamobile-waydroid/omamobile-waydroid-harden usr/lib/omamobile-waydroid/omamobile-waydroid-mesa \
          usr/share/omamobile-waydroid/lxc-omamobile.conf \
          usr/lib/systemd/system/waydroid-container.service.d/omamobile.conf \
+         usr/lib/omamobile-waydroid/omamobile-waydroid-camera usr/lib/omamobile-waydroid/omamobile-waydroid-camera-hal \
+         usr/lib/systemd/system/omamobile-waydroid-camera.service usr/lib/udev/rules.d/72-omamobile-waydroid-camera.rules \
          usr/share/libalpm/hooks/90-omamobile-waydroid.hook etc/omamobile/waydroid.conf \
          usr/share/licenses/omamobile-waydroid/LICENSE usr/share/omamobile/waydroid/version; do
   [[ -e $t/stage/$f ]] || fail "not staged: $f"
@@ -228,6 +230,274 @@ python3 -I -c 'import ast, sys; [ast.parse(open(f).read()) for f in sys.argv[1:]
 # A Waydroid whose lines changed must be refused, not silently accepted
 echo 'def other(): pass' > "$r/usr/lib/waydroid/tools/helpers/lxc.py"
 if python3 -I $h patch "$r" 2> /dev/null > /dev/null; then fail "patch accepts an unknown lxc.py"; fi
+
+# Cameras (omamobile-waydroid-camera). The camera list: the example parses,
+# and lists that would put text into the GStreamer pipeline, the LXC include or
+# Android's XML are refused
+c=$t/cameras.conf
+cat > "$c" <<'CONF'
+[waydroid]
+size = 1280x960
+[main]
+libcamera = /base/soc@0/cci@ac4a000/i2c-bus@1/camera@1a
+source = 1992x1500
+[front]
+libcamera = /base/soc@0/cci@ac4b000/i2c-bus@0/camera@10
+source = 1440x1080
+flip = rotate-180
+facing = front
+CONF
+cam=lib/omamobile-waydroid-camera
+python3 -I $cam check-conf "$c" > "$t/cam.log" || { cat "$t/cam.log"; fail "camera list does not parse"; }
+grep -q '/dev/video60  main ' "$t/cam.log" && grep -q '/dev/video61  front ' "$t/cam.log" || fail "camera numbering: $(cat "$t/cam.log")"
+python3 -I $cam android-conf "$c" | sed 1d | python3 -I -c 'import sys, xml.dom.minidom; xml.dom.minidom.parseString(sys.stdin.read())' \
+  || fail "Android's camera config is not XML"
+# with the back and front providers: two configs, each skipping the other's
+# devices, each with its own orientation
+python3 -I $cam android-conf "$c" split > "$t/split.xml"
+[[ $(grep -c '^<!-- etc/external_camera_\(config\|front\).xml -->$' "$t/split.xml") == 2 ]] || fail "split: not two configs"
+[[ $(sed -n '/external_camera_config.xml -->/,/external_camera_front.xml -->/p' "$t/split.xml" | grep -E '<id>|Orientation' | tr -d ' \n') == '<id>61</id><Orientationdegree="90"/>' ]] \
+  || fail "split: the back provider must skip the front camera (61), orientation 90"
+[[ $(sed -n '/external_camera_front.xml -->/,$p' "$t/split.xml" | grep -E '<id>|Orientation' | tr -d ' \n') == '<id>60</id><Orientationdegree="270"/>' ]] \
+  || fail "split: the front provider must skip the main camera (60), orientation 270"
+python3 -I $cam android-conf "$c" | grep -q '<Limit width="1280" height="960" fpsBound="30.0" />' || fail "FpsList lacks the device size"
+python3 -I $cam android-conf "$c" | grep -q '<Orientation degree="90"/>' || fail "no orientation"
+# media profiles: Camera1 needs a video encoder at least as large as the
+# camera's size, and MediaProfiles.cpp CHECKs each attribute by position
+python3 -I -B $cam media-profiles "$c" > "$t/mp.xml"
+python3 -I - "$t/mp.xml" <<'PY' || fail "media profiles"
+import sys, xml.dom.minidom
+d = xml.dom.minidom.parse(sys.argv[1])
+order = {"Video": ["codec", "bitRate", "width", "height", "frameRate"],
+         "Audio": ["codec", "bitRate", "sampleRate", "channels"],
+         "EncoderProfile": ["quality", "fileFormat", "duration"],
+         "VideoEncoderCap": ["name", "enabled", "minBitRate", "maxBitRate", "minFrameWidth", "maxFrameWidth",
+                             "minFrameHeight", "maxFrameHeight", "minFrameRate", "maxFrameRate"],
+         "AudioEncoderCap": ["name", "enabled", "minBitRate", "maxBitRate", "minSampleRate", "maxSampleRate",
+                             "minChannels", "maxChannels"],
+         "CamcorderProfiles": ["cameraId"], "EncoderOutputFileFormat": ["name"]}
+text = open(sys.argv[1]).read()
+import re
+for tag, names in order.items():
+    for m in re.finditer(rf"<{tag} ([^>]*?)/?>", text):
+        got = re.findall(r'(\w+)="', m[1])
+        assert got[:len(names)] == names, (tag, got)
+cams = [e.getAttribute("cameraId") for e in d.getElementsByTagName("CamcorderProfiles")]
+assert cams == ["0", "1"], cams
+cap = [e for e in d.getElementsByTagName("VideoEncoderCap") if e.getAttribute("name") == "h264"][0]
+assert int(cap.getAttribute("maxFrameWidth")) * int(cap.getAttribute("maxFrameHeight")) >= 1280 * 960
+assert all(v.getAttribute("width") == "1280" and v.getAttribute("height") == "960" for v in d.getElementsByTagName("Video"))
+PY
+# the front camera's flip is rotate-180 for its own provider (orientation
+# 270); with one provider it is shown at 90, so it gets another half turn
+python3 -I $cam pipeline front "$c" split | grep -c '^libcamerasrc camera-name="/base/soc@0/cci@ac4b000/i2c-bus@0/camera@10" ! video/x-raw,width=1440,height=1080 ! .*videoflip method=rotate-180 ! jpegenc ' >/dev/null \
+  || fail "front pipeline (split): $(python3 -I $cam pipeline front "$c" split)"
+if python3 -I $cam pipeline front "$c" | grep -c videoflip >/dev/null; then fail "front pipeline, one provider: rotate-180 and a half turn are none"; fi
+python3 -I -B - "$cam" <<'PY' || fail "flip composition"
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("cam", sys.argv[1])
+spec = importlib.util.spec_from_loader("cam", loader); m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+t = m.turned
+assert t("none", 180) == "rotate-180" and t("rotate-180", 180) == "none"
+assert t("clockwise", 180) == "counterclockwise" and t("none", 90) == "clockwise"
+assert t("horizontal-flip", 180) == "vertical-flip" and t("upper-left-diagonal", 180) == "upper-right-diagonal"
+assert all(t(t(f, 90), 270) == f for f in m.TRANSFORMS)
+PY
+if python3 -I $cam pipeline main "$c" | grep -c videoflip >/dev/null; then fail "a flip in the main pipeline"; fi
+for bad in 'libcamera = /x" ! filesink location=/etc/shadow' 'source = 1992x1500x3' 'source = 99999x1500' 'flip = sideways' \
+           'facing = up' 'source = 1991x1500'; do
+  key=${bad%% =*}
+  sed "/^\[front\]/,\$ { /^$key = /d }; /^\[front\]/a $bad" "$c" > "$t/bad.conf"
+  if python3 -I $cam check-conf "$t/bad.conf" > /dev/null 2>&1; then fail "camera list accepts '$bad'"; fi
+done
+printf '[waydroid]\n' > "$t/bad.conf"
+if python3 -I $cam check-conf "$t/bad.conf" > /dev/null 2>&1; then fail "camera list accepts no cameras"; fi
+printf '[Bad Name]\nlibcamera = x\nsource = 640x480\n' > "$t/bad.conf"
+if python3 -I $cam check-conf "$t/bad.conf" > /dev/null 2>&1; then fail "camera list accepts a name with spaces"; fi
+
+# The LXC include, against a fake sysfs: our loopback devices (virtual, our
+# label), a CAMSS node and someone else's loopback device
+fs=$t/fs
+v=$fs/sys/class/video4linux
+mkdir -p "$v"
+video() {  # video NR PARENT NAME MAJOR:MINOR
+  mkdir -p "$fs/sys/devices/$2/video4linux/video$1"
+  echo "$3" > "$fs/sys/devices/$2/video4linux/video$1/name"
+  echo "$4" > "$fs/sys/devices/$2/video4linux/video$1/dev"
+  ln -s "../../devices/$2/video4linux/video$1" "$v/video$1"
+}
+video 60 virtual 'Omamobile Waydroid main' 81:5
+video 61 virtual 'Omamobile Waydroid front' 81:6
+video 0 platform/soc@0/ac6a000.camss 'qcom-camss vfe0_rdi0' 81:0
+video 70 virtual 'OBS Virtual Camera' 81:9
+video 71 platform/soc@0/fake 'Omamobile Waydroid evil' 81:10
+lf=$t/lxc-camera.conf
+cat > "$lf" <<'LXC'
+# Written by omamobile-waydroid-camera
+lxc.mount.entry = /dev/video60 dev/video60 none bind,create=file,optional 0 0
+lxc.cgroup2.devices.allow = c 81:5 rwm
+lxc.mount.entry = /dev/video61 dev/video61 none bind,create=file,optional 0 0
+lxc.cgroup2.devices.allow = c 81:6 rwm
+LXC
+SYSFS_PREFIX=$fs python3 -I $cam lxc-verify "$lf" || fail "lxc-verify refuses our own devices"
+for bad in 'lxc.mount.entry = /dev/video0 dev/video0 none bind,create=file,optional 0 0' \
+           'lxc.cgroup2.devices.allow = c 81:0 rwm' 'lxc.cgroup2.devices.allow = c 81:9 rwm' \
+           'lxc.mount.entry = /dev/video70 dev/video70 none bind,create=file,optional 0 0' \
+           'lxc.mount.entry = /dev/video71 dev/video71 none bind,create=file,optional 0 0' \
+           'lxc.cgroup2.devices.allow = c 81:10 rwm' 'lxc.cgroup2.devices.allow = c 81:* rwm' \
+           'lxc.cgroup2.devices.allow = a' 'lxc.cgroup2.devices.allow = b 8:0 rwm' \
+           'lxc.cgroup2.devices.allow = /dev/video60 rwm' \
+           'lxc.mount.entry = /dev/video60 dev/video0 none bind,create=file,optional 0 0' \
+           'lxc.mount.entry = /dev/video60 dev/video60 none rbind,create=file,optional 0 0' \
+           'lxc.mount.entry = /dev/sda dev/video60 none bind,create=file,optional 0 0' \
+           'lxc.hook.start = /bin/sh -c id' 'lxc.include = /etc/shadow'; do
+  { cat "$lf"; echo "$bad"; } > "$t/bad-lxc.conf"
+  if SYSFS_PREFIX=$fs python3 -I $cam lxc-verify "$t/bad-lxc.conf" > /dev/null; then fail "lxc-verify accepts: $bad"; fi
+done
+# harden: no camera list, no camera include (other phones are unchanged)
+python3 -I $h config "$r" > /dev/null || fail "config"
+if grep -q lxc-camera.conf "$lx/config"; then fail "camera include added without a camera list"; fi
+# with the device package's list: the include and an empty file, once
+mkdir -p "$r/usr/share/omamobile/waydroid"
+cp "$c" "$r/usr/share/omamobile/waydroid/cameras.conf"
+python3 -I $h config "$r" > /dev/null && python3 -I $h config "$r" > /dev/null || fail "config with cameras"
+[[ $(grep -cx 'lxc.include = /var/lib/omamobile-waydroid/lxc-camera.conf' "$lx/config") == 1 ]] || fail "camera include not added once"
+[[ -f $r/var/lib/omamobile-waydroid/lxc-camera.conf ]] || fail "empty camera include not created"
+SYSFS_PREFIX=$fs python3 -I $h verify "$r" > /dev/null || fail "verify refuses the empty camera include"
+cp "$lf" "$r/var/lib/omamobile-waydroid/lxc-camera.conf"
+SYSFS_PREFIX=$fs python3 -I $h verify "$r" > /dev/null || fail "verify refuses our camera devices"
+echo 'lxc.cgroup2.devices.allow = c 81:0 rwm' >> "$r/var/lib/omamobile-waydroid/lxc-camera.conf"
+if SYSFS_PREFIX=$fs python3 -I $h verify "$r" > "$t/cam-verify.log"; then fail "verify accepts a CAMSS node in the camera include"; fi
+grep -q 'not one of our camera devices' "$t/cam-verify.log" || fail "verify does not name the CAMSS node"
+rm "$r/var/lib/omamobile-waydroid/lxc-camera.conf"
+if SYSFS_PREFIX=$fs python3 -I $h verify "$r" > /dev/null; then fail "verify accepts a missing camera include"; fi
+# the units: the camera service starts before the container, stops with it,
+# and runs only with a camera list and the owner's switch
+u=systemd/omamobile-waydroid-camera.service
+grep -qx 'ConditionPathExists=/etc/omamobile/waydroid-camera-enable' $u || fail "camera service without the owner's switch"
+grep -qx 'Before=waydroid-container.service' $u && grep -qx 'PartOf=waydroid-container.service' $u || fail "camera service ordering"
+grep -qx 'Type=notify' $u || fail "camera service must say when its devices are ready"
+# the udev rule: only our devices (by their name), Android's camera group, no seat ACL
+grep -qx 'SUBSYSTEM=="video4linux", ATTR{name}=="Omamobile Waydroid \*", GROUP="1006", MODE="0660", TAG-="uaccess"' udev/72-omamobile-waydroid-camera.rules \
+  || fail "camera udev rule"
+grep -q '^LABEL_PREFIX = "Omamobile Waydroid "$' lib/omamobile-waydroid-camera || fail "the udev rule and the camera tool disagree on the device name"
+grep -q '^Wants=.*omamobile-waydroid-camera.service' systemd/waydroid-container-omamobile.conf || fail "container does not pull in the cameras"
+
+# The patched providers (omamobile-waydroid-camera-hal), on a synthetic
+# vendor image: 32-bit ARM ELF headers around the instruction pattern, the
+# config path and the instance name (no Waydroid file is in this repository)
+if command -v mke2fs >/dev/null && command -v debugfs >/dev/null; then
+  hal=lib/omamobile-waydroid-camera-hal
+  vd=$t/vendor-tree
+  mkdir -p "$vd/lib" "$vd/bin/hw" "$vd/etc/vintf"
+  cat > "$vd/etc/vintf/manifest.xml" <<'XML'
+<manifest version="1.0" type="device" target-level="5">
+    <hal format="hidl">
+        <name>android.hardware.audio</name>
+        <transport>hwbinder</transport>
+        <version>4.0</version>
+        <interface>
+            <name>IDevicesFactory</name>
+            <instance>default</instance>
+        </interface>
+        <fqname>@4.0::IDevicesFactory/default</fqname>
+    </hal>
+    <hal format="hidl">
+        <name>android.hardware.camera.provider</name>
+        <transport>hwbinder</transport>
+        <version>2.7</version>
+        <interface>
+            <name>ICameraProvider</name>
+            <instance>external/0</instance>
+        </interface>
+        <fqname>@2.7::ICameraProvider/external/0</fqname>
+    </hal>
+</manifest>
+XML
+  python3 -I - "$vd" <<'PY'
+import sys
+d = sys.argv[1]
+elf = b"\x7fELF\x01\x01\x01" + b"\0" * 11 + (40).to_bytes(2, "little") + b"\0" * 32
+code = bytes.fromhex("0521 0220 0df1 3502 8df8 3500 c0f2 0801 2046 0123".replace(" ", ""))
+other = bytes.fromhex("0521 0320 0df1 3502 8df8 3500 c0f2 0801".replace(" ", ""))  # not facing: movs r0, #3
+# configureStreams(): mov.w r0, #0x23; add r1, r7; it pl; movwpl r0, #0x5659; it pl; movtpl r0, #0x3231
+yv12 = bytes.fromhex("4ff02300 3944 58bf 45f25960 58bf c3f23120".replace(" ", ""))
+lib = (elf + b"\0" * 64 + other + b"\0" * 16 + code + b"\0" * 16 + yv12 + b"\0" * 16
+       + b"/vendor/etc/external_camera_config.xml\0" + b"\0" * 8)
+open(f"{d}/lib/camera.device@3.4-external-impl.so", "wb").write(lib)
+# main(): "external" from read-only data, "/0" by movw r2, #0x302f; strh.w r2, [sp, #0xd]
+movw = bytes.fromhex("43f22f02 adf80d20".replace(" ", ""))
+svc = elf + b"\0" * 32 + b"CameraProvider@2.7 external webcam\0external/0\0" + b"\0" * 8 + movw + b"\0" * 8
+open(f"{d}/bin/hw/android.hardware.camera.provider@2.7-external-service", "wb").write(svc)
+PY
+  mke2fs -q -t ext4 -d "$vd" "$t/vendor.img" 8M || fail "mke2fs"
+  ov=$t/overlay
+  mkdir -p "$ov/etc/vintf/manifest"
+  echo '<manifest/>' > "$ov/etc/vintf/manifest/omamobile-camera-front.xml"   # 0.1.7's first version
+  python3 -I -B $hal patch "$t/vendor.img" "$ov" > "$t/hal.log" || { cat "$t/hal.log"; fail "camera-hal patch"; }
+  python3 -I -B $hal status "$ov" > /dev/null || fail "camera-hal status after patch"
+  python3 -I - "$vd" "$ov" <<'PY' || fail "camera-hal patched bytes"
+import sys
+vd, ov = sys.argv[1:3]
+orig = open(f"{vd}/lib/camera.device@3.4-external-impl.so", "rb").read()
+back = open(f"{ov}/lib/camera.device@3.4-external-impl.so", "rb").read()
+front = open(f"{ov}/lib/omamobile-front/camera.device@3.4-external-impl.so", "rb").read()
+at = orig.find(bytes.fromhex("05210220")) + 2
+while orig[at - 2:at + 2] != bytes.fromhex("05210220") or orig[at + 10:at + 14] != bytes.fromhex("c0f20801"):
+    at = orig.find(bytes.fromhex("05210220"), at) + 2
+diff = [i for i in range(len(orig)) if orig[i] != back[i]]
+y = orig.find(bytes.fromhex("58bf45f25960"))
+assert back[y:y + 12] == bytes.fromhex("00bf aff30080 00bf aff30080".replace(" ", ""))   # YV12 choice: NOPs
+assert back[y - 6:y] == orig[y - 6:y]                                                    # mov.w r0, #0x23 stays
+assert diff == [at] + [i for i in range(y, y + 12) if orig[i] != back[i]] and back[at] == 1, (diff, at)
+assert front[y:y + 12] == back[y:y + 12]
+assert front[at] == 0 and b"/vendor/etc/external_camera_front.xml\0" in front
+assert b"/vendor/etc/external_camera_config.xml" not in front
+assert orig.find(bytes.fromhex("05210320")) == back.find(bytes.fromhex("05210320")) > 0   # the decoy is untouched
+svc = open(f"{ov}/bin/hw/omamobile-camera-front-service", "rb").read()
+osvc = open(f"{vd}/bin/hw/android.hardware.camera.provider@2.7-external-service", "rb").read()
+assert bytes.fromhex("43f22f12adf80d20") in svc                     # movw r2, #0x312f: "/1"
+assert [i for i in range(len(osvc)) if osvc[i] != svc[i]] == [osvc.find(bytes.fromhex("43f22f02")) + 3]
+rc = open(f"{ov}/etc/init/omamobile-camera-front.rc").read()
+assert "setenv LD_LIBRARY_PATH /vendor/lib/omamobile-front" in rc and "ICameraProvider external/1" in rc
+import os, xml.dom.minidom
+man = open(f"{ov}/etc/vintf/manifest.xml").read()
+orig_man = open(f"{vd}/etc/vintf/manifest.xml").read()
+xml.dom.minidom.parseString(man)
+added = [l.strip() for l in man.splitlines() if l not in orig_man.splitlines()]
+assert added == ["<instance>external/1</instance>", "<fqname>@2.7::ICameraProvider/external/1</fqname>"], added
+assert man.count("<name>android.hardware.camera.provider</name>") == 1      # one entry, never a second
+assert not os.path.exists(f"{ov}/etc/vintf/manifest/omamobile-camera-front.xml")   # the fragment broke Android
+PY
+  python3 -I -B $hal check "$t/vendor.img" "$ov" > /dev/null || fail "camera-hal check refuses its own image"
+  [[ $(stat -c %a "$ov/bin/hw/omamobile-camera-front-service") == 755 ]] || fail "front service not executable"
+  # a newer vendor image: check removes the patch (its manifest would hide the new one's)
+  cp "$vd/etc/vintf/manifest.xml" "$t/manifest.saved"
+  sed -i 's/target-level="5"/target-level="6"/' "$vd/etc/vintf/manifest.xml"
+  rm -f "$t/vendor2.img"; mke2fs -q -t ext4 -d "$vd" "$t/vendor2.img" 8M
+  if python3 -I -B $hal check "$t/vendor2.img" "$ov" > /dev/null 2>&1; then fail "camera-hal check accepts a changed image"; fi
+  [[ ! -e $ov/etc/vintf/manifest.xml && ! -e $ov/lib/camera.device@3.4-external-impl.so ]] || fail "camera-hal check left a stale patch"
+  cp "$t/manifest.saved" "$vd/etc/vintf/manifest.xml"
+  python3 -I -B $hal patch "$t/vendor.img" "$ov" > /dev/null || fail "camera-hal patch, again"
+  # a changed file is no longer "installed"; remove takes everything away
+  printf x >> "$ov/etc/init/omamobile-camera-front.rc"
+  if python3 -I -B $hal status "$ov" > /dev/null; then fail "camera-hal status ignores a changed file"; fi
+  python3 -I -B $hal remove "$ov" > /dev/null
+  [[ -z $(find "$ov" -type f) ]] || fail "camera-hal remove left: $(find "$ov" -type f)"
+  # a provider whose code differs is refused: the pattern twice, or not at all
+  python3 -I - "$vd" <<'PY'
+import sys
+p = f"{sys.argv[1]}/lib/camera.device@3.4-external-impl.so"
+d = open(p, "rb").read()
+code = bytes.fromhex("05210220 0df13502 8df83500 c0f20801".replace(" ", ""))
+open(p, "wb").write(d + code)
+PY
+  rm -f "$t/vendor.img"; mke2fs -q -t ext4 -d "$vd" "$t/vendor.img" 8M
+  if python3 -I -B $hal patch "$t/vendor.img" "$ov" > /dev/null 2>&1; then fail "camera-hal patches a library with the pattern twice"; fi
+  [[ ! -e $ov/lib/camera.device@3.4-external-impl.so ]] || fail "camera-hal wrote files before refusing"
+else
+  echo "skip: camera-hal test (no mke2fs/debugfs)"
+fi
 
 # Mesa: the row swap on a fake library (debugfs is not needed for this part)
 python3 -I - lib/omamobile-waydroid-mesa <<'PY' || fail "mesa row constants"

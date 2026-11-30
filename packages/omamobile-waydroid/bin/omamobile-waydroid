@@ -10,6 +10,9 @@
 #                                       regenerate Waydroid's config
 #   omamobile-waydroid firewall on|off  ufw rules for waydroid0 (DHCP, DNS, routing)
 #   omamobile-waydroid on|off           start at boot (the container service)
+#   omamobile-waydroid camera on|off|status
+#                                       the phone's cameras in Android, on a
+#                                       phone whose device package lists them
 #   omamobile-waydroid status
 #
 # Nothing starts by itself: the package installs with Waydroid off.
@@ -79,6 +82,14 @@ render_driver() {
   done
 }
 
+vendor_img() {
+  local img
+  for img in "$WORK/images/vendor.img" /usr/share/waydroid-extra/images/vendor.img /etc/waydroid-extra/images/vendor.img; do
+    [[ -f $img ]] && { echo "$img"; return; }
+  done
+  return 1
+}
+
 cmd_mesa() {
   need_root
   local img drv
@@ -143,6 +154,55 @@ cmd_onoff() {
   esac
 }
 
+CAMERA_ENABLE=/etc/omamobile/waydroid-camera-enable
+
+cmd_camera() {
+  local verb=${1:-status}
+  case $verb in
+    on)
+      need_root
+      "$LIB/omamobile-waydroid-camera" check-conf || die "this phone has no camera list (its device package ships none)"
+      # Back and front cameras instead of "external" ones: patched copies of
+      # the vendor image's USB camera provider in the overlay. Without them
+      # the cameras still work, all as external cameras.
+      local img
+      if img=$(vendor_img); then
+        "$LIB/omamobile-waydroid-camera-hal" patch "$img" "$WORK/overlay/vendor" ||
+          echo "omamobile-waydroid: the provider could not be patched; Android sees every camera as external" >&2
+      else
+        echo "omamobile-waydroid: no vendor.img (omamobile-waydroid init first); cameras will be external" >&2
+      fi
+      install -Dm644 /dev/null "$CAMERA_ENABLE"
+      if [[ $MULTI_WINDOWS == true ]]; then
+        # Waydroid's hwcomposer hands each layer to the compositor as a
+        # one-plane dmabuf; a camera preview is YUV, which Hyprland doesn't
+        # take, and the composer aborts (WAYDROID-CAMERA-PLAN, 2026-11-28)
+        echo "omamobile-waydroid: warning: in multi-window mode a camera preview crashes Waydroid's display." >&2
+        echo "  Set MULTI_WINDOWS=false in $CONF, then: sudo omamobile-waydroid props" >&2
+      fi
+      echo "Android may use the cameras from the next container start:"
+      echo "  sudo systemctl restart waydroid-container"
+      ;;
+    off)
+      need_root
+      rm -f "$CAMERA_ENABLE"
+      systemctl stop omamobile-waydroid-camera.service 2>/dev/null || true
+      "$LIB/omamobile-waydroid-camera-hal" remove "$WORK/overlay/vendor"
+      rm -f "$WORK/overlay/vendor/etc/external_camera_config.xml" "$WORK/overlay/vendor/etc/external_camera_front.xml" \
+        "$WORK/overlay/vendor/odm/etc/media_profiles_V1_0.xml"
+      echo "Cameras off for Android. Restart the container to drop the devices from it:"
+      echo "  sudo systemctl restart waydroid-container"
+      ;;
+    status)
+      if [[ -e $CAMERA_ENABLE ]]; then echo "cameras: on ($CAMERA_ENABLE)"; else echo "cameras: off"; fi
+      "$LIB/omamobile-waydroid-camera" check-conf 2>&1 || true
+      "$LIB/omamobile-waydroid-camera-hal" status "$WORK/overlay/vendor" 2>&1 || true
+      systemctl --no-pager --lines=5 status omamobile-waydroid-camera.service 2>/dev/null | sed -n '1,3p;6,$p' || true
+      ;;
+    *) die "camera on|off|status" ;;
+  esac
+}
+
 cmd_status() {
   systemctl --no-pager --lines=0 status waydroid-container.service 2>/dev/null | sed -n 1,3p || true
   waydroid status 2>/dev/null || true
@@ -155,6 +215,7 @@ case ${1:-} in
   props) cmd_props ;;
   firewall) shift; cmd_firewall "${1:-}" ;;
   on|off) cmd_onoff "$1" ;;
+  camera) shift; cmd_camera "${1:-status}" ;;
   status) cmd_status ;;
-  *) sed -n '4,14p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '4,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

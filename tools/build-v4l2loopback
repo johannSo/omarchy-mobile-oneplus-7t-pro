@@ -1,0 +1,69 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Build v4l2loopback (GPL-2.0, out of tree) against a kernel build, for the
+# Waydroid cameras (omamobile-waydroid-camera; device/hotdog/WAYDROID-CAMERA-PLAN.md).
+# Laptop only, in the project's build container with the pinned clang; no
+# phone. The module goes where omamobile-waydroid-camera looks for it on the
+# phone, outside /usr/lib/modules so that modules-push never has to replace
+# a hand-installed module:
+#
+#   tools/build-v4l2loopback KERNEL_OUT            -> out/v4l2loopback/<release>/v4l2loopback.ko
+#   then, with the owner's go:
+#   tools/phone-ssh 'install -Dm644 /dev/stdin /var/lib/omamobile/modules/<release>/v4l2loopback.ko' \
+#     < out/v4l2loopback/<release>/v4l2loopback.ko
+#
+# The source is the release tarball from GitHub, pinned by its sha256, with
+# the patches in tools/v4l2loopback/ applied (Android's USB camera provider
+# refuses v4l2loopback's MJPEG buffer size as released).
+set -euo pipefail
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+VERSION=0.15.4
+SHA256=21a17702648aa6a937b88a93bd71ef9f547815ead28719cafcfcc247396643dc
+URL=https://github.com/v4l2loopback/v4l2loopback/archive/refs/tags/v$VERSION.tar.gz
+
+die() { echo "build-v4l2loopback: $*" >&2; exit 1; }
+out=${1:?Usage: tools/build-v4l2loopback KERNEL_OUT}
+out=$(cd -- "$out" && pwd) || die "no kernel build at $1"
+[[ -f $out/.config && -f $out/Module.symvers && -f $out/include/config/kernel.release ]] ||
+  die "$out is not a finished kernel build (.config, Module.symvers, kernel.release)"
+grep -qx 'CONFIG_VIDEO_DEV=[ym]' "$out/.config" || die "$out has no V4L2 (CONFIG_VIDEO_DEV)"
+release=$(cat "$out/include/config/kernel.release")
+
+# shellcheck source=/dev/null
+. "$ROOT/omamobile.conf"
+[[ -f $ROOT/omamobile.local.conf ]] && . "$ROOT/omamobile.local.conf"
+TOOLCHAIN_DIR=${OMAMOBILE_TOOLCHAIN:-${XDG_CACHE_HOME:-$HOME/.cache}/omamobile/toolchain}
+clang=${CLANG_DIR:-$(ls -d "$TOOLCHAIN_DIR"/clang-r* 2>/dev/null | sort | tail -1 || true)}
+[[ -n $clang && -x $clang/bin/clang ]] || die "no clang (tools/fetch-toolchain, or set CLANG_DIR)"
+
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/omamobile/v4l2loopback
+tarball=$cache/v4l2loopback-$VERSION.tar.gz
+mkdir -p "$cache"
+if [[ ! -f $tarball ]] || ! echo "$SHA256  $tarball" | sha256sum -c --quiet 2>/dev/null; then
+  curl -fsSL -o "$tarball.part" "$URL"
+  echo "$SHA256  $tarball.part" | sha256sum -c --quiet || { rm -f "$tarball.part"; die "checksum mismatch for $URL"; }
+  mv "$tarball.part" "$tarball"
+fi
+
+src=$(mktemp -d "$cache/build.XXXXXX")
+trap 'rm -rf "$src"' EXIT
+tar -C "$src" -xzf "$tarball" --strip-components=1
+for p in "$ROOT"/tools/v4l2loopback/*.patch; do
+  patch -d "$src" -p1 --quiet --forward < "$p" || die "$(basename "$p") does not apply to $VERSION"
+done
+# The source tree is the kernel worktree the build output points at
+ksrc=$(readlink -f "$out/source" 2>/dev/null || true)
+mounts=(-v "$out:$out" -v "$src:$src" -v "$clang:/opt/omamobile/clang:ro")
+[[ -n $ksrc && -d $ksrc ]] && mounts+=(-v "$ksrc:$ksrc:ro")
+docker run --rm "${mounts[@]}" \
+  -e PATH=/opt/omamobile/clang/bin:/usr/local/bin:/usr/bin:/bin \
+  -w "$src" "$IMAGE" \
+  make -C "$out" ARCH=arm64 LLVM=1 M="$src" modules >/dev/null
+ko=$src/v4l2loopback.ko
+[[ -f $ko ]] || die "no module built"
+magic=$(modinfo -F vermagic "$ko")
+[[ $magic == "$release "* ]] || die "vermagic '$magic' is not $release"
+dest=$ROOT/out/v4l2loopback/$release
+install -Dm644 "$ko" "$dest/v4l2loopback.ko"
+( cd "$dest" && sha256sum v4l2loopback.ko > v4l2loopback.ko.sha256 )
+echo "v4l2loopback $VERSION + $(ls "$ROOT"/tools/v4l2loopback/*.patch | wc -l) patch(es) for $release: $dest/v4l2loopback.ko ($(cut -c1-12 "$dest/v4l2loopback.ko.sha256"))"

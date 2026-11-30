@@ -10,12 +10,15 @@ d=${1:?Usage: ./install DESTDIR}
 [[ $d == /* && $d != "/" ]] || { echo "Use an absolute staging directory" >&2; exit 1; }
 l=$d/usr/lib/omamobile-waydroid
 install -Dm755 bin/omamobile-waydroid "$d/usr/bin/omamobile-waydroid"
-for f in omamobile-waydroid-check omamobile-waydroid-harden omamobile-waydroid-mesa; do
+for f in omamobile-waydroid-check omamobile-waydroid-harden omamobile-waydroid-mesa omamobile-waydroid-camera omamobile-waydroid-camera-hal; do
   install -Dm755 "lib/$f" "$l/$f"
 done
 install -Dm644 lib/lxc-omamobile.conf "$d/usr/share/omamobile-waydroid/lxc-omamobile.conf"
 install -Dm644 systemd/waydroid-container-omamobile.conf \
   "$d/usr/lib/systemd/system/waydroid-container.service.d/omamobile.conf"
+install -Dm644 systemd/omamobile-waydroid-camera.service \
+  "$d/usr/lib/systemd/system/omamobile-waydroid-camera.service"
+install -Dm644 udev/72-omamobile-waydroid-camera.rules "$d/usr/lib/udev/rules.d/72-omamobile-waydroid-camera.rules"
 install -Dm644 libalpm/90-omamobile-waydroid.hook "$d/usr/share/libalpm/hooks/90-omamobile-waydroid.hook"
 install -Dm644 etc/omamobile/waydroid.conf "$d/etc/omamobile/waydroid.conf"
 install -Dm644 LICENSE "$d/usr/share/licenses/omamobile-waydroid/LICENSE"

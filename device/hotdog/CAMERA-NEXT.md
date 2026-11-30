@@ -92,24 +92,19 @@ Follow-ups in the same area:
 - Calibrate `zoom` and `axis` per lens on our own frames (CAMERA-PLAN of
   cheetah describes the method).
 
-## 2. Front camera: the pop-up (P3-P5)
+## 2. Front camera: the pop-up
 
-The IMX471 streams (`cam -c 3`), but it sits in the motorised pop-up, which
-has never been moved under Linux. P0-P2 passed: the hall sensors on i2c-0
-answer and read "down" (`up=-11 down=-325`), the LPG is `pwmchip0`, and the
-pop-up tool (`omamobile-hotdog-popup`, device-hotdog 0.1.6) refuses moves
-from an unknown position.
+P3-P5 passed on 2026-11-28, with drop protection from the accelerometer
+(CAMERA-PLAN §7). Left:
 
-- **To do:** CAMERA-PLAN §6 P3 (first move up), P4 (down, then five
-  cycles), P5 (the front camera follows the pop-up), each announced, with
-  the owner watching, the phone flat and the slot clear. Never write hall
-  register 0x06.
-- **Then:** wire the pop-up to the camera's open and close (omacam's front
-  camera or a libcamera hook), with the camera closed whenever the pop-up
-  is down.
-- **Done when:** opening the front camera in omacam raises the pop-up and
-  closing it lowers it, five times in a row, and the front picture is
-  upright and mirrored.
+- **Make it stay:** install device-hotdog 0.1.26, remove `/root/omamobile-hotdog-popup`,
+  and `systemctl enable --now omamobile-hotdog-popup` (the owner's decision 4;
+  the enable file exists on the phone).
+- **Faster drop detection:** `ssccli` streams at the SSC's default rate
+  (about 26 Hz). libssc has a `sample-rate` property; a small client at
+  100 Hz would cut the detection from about 0.1 s to about 0.06 s.
+- **Done when:** the service starts at boot and the front camera rises and
+  lowers five times in a row in omacam, picture upright and mirrored.
 
 ## 3. The random bad RAM boots
 
@@ -128,12 +123,43 @@ Signs of a bad boot:
   (`hostbyte=0x07`, the UFS interrupt count frozen), so the root never
   mounts and the initramfs stays up with SSH.
 
-Nothing is written in a bad boot (the root is never mounted), and `boot_a`
-boots from ABL have not shown it. The common factor of UFS and the display
+Nothing is written in a bad boot (the root is never mounted). `boot_a`
+boots from ABL didn't show it until 2026-11-29 (below). The common factor of UFS and the display
 failing together points at something shared: RPMh votes, the interconnect,
 or the clocks ABL leaves running after its fastboot screen. The bad boot
 of 2026-11-12 was sent within seconds of fastboot appearing, so the time
 spent in fastboot is not the whole story.
+
+**2026-11-29: a bad boot from `boot_a` (ABL), not a RAM boot**
+(`7.3.0-rc6-omamobile-crypt1-gf3a11a5f5062`, log
+`logs/hotdog/badboot-2026-11-29.log`, not committed). The owner saw a black
+screen or TV noise at boot. ABL had started the phone on the charger
+(`androidboot.mode=charger`, `startupmode=dc_charger`), so the initramfs was
+in its charging wait (`omamobile-pinpad --charger`: dark, Power held 1 s
+restarts). Late from the first second again (s6sy761 2 s, `scsi host0` at 4 s,
+the storage guard about 80 ms per partition, `msm` bound at 14 s and
+initialized at 51 s). UFS worked this time; the display did not: `SET_DISPLAY_ON
+failed: -110` (DSI command DMA timeout) at 133 s, then `ctl 1 reset failure`,
+`frame done timeout` and `drm_fb_helper_damage_work` stuck in
+`drm_crtc_wait_one_vblank`. SSH answered after minutes (ping 2.4 s); no task
+in D state, CPUs at normal clocks (1.5/2.0/1.6 GHz), about 40 °C. So it isn't
+only RAM boots, and not only after fastboot: the 11-12 bad boot was
+`startupmode=pwrkey` from fastboot, this one a charger start.
+
+**Later on 2026-11-29: five bad boots in a row** (same kernel, `boot_a`,
+`androidboot.mode=normal`, the fingerprint runbook's reboots,
+FINGERPRINT-PLAN §8.5). Restarts tried: one `systemctl reboot`, two sysrq
+`b` from the initramfs with the root still locked, and one cold start
+(Power held until off). One clean boot came between the first and the
+second. UFS was fine in all of them (`scsi host0` at 7-8 s, no link
+errors), and `msm` initialized at 22-37 s. The panel failed later: either
+its init (`sending COMPRESSION_MODE failed: -110`, `sending dcs data c3 00
+failed: -110`) at about 96-106 s, black screen, or no init error and then
+`frame done timeout` from about 120 s, with noise on the panel. Blanking
+and unblanking fb0 in the initramfs did not bring the panel back
+(`intf1 ctl start interrupt wait failed`). The boot after the owner's
+restart, following a few minutes in the bad state, was clean. The phone
+had just run the shell's test suite for about 25 minutes.
 
 - **To do:** compare a good and a bad boot's `dmesg` (ufshcd and DPU probe
   times, `sync_state` messages, which clocks and regulators are on);

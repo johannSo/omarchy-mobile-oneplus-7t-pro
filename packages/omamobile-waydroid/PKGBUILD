@@ -3,12 +3,16 @@
 pkgname=omamobile-waydroid
 pkgver=$(cat "${startdir:-.}/version")
 pkgrel=1
-pkgdesc="Omamobile Waydroid integration: kernel checks, container hardening, Mali-G710 Mesa overlay, ufw rules"
+pkgdesc="Omamobile Waydroid integration: kernel checks, container hardening, Mali-G710 Mesa overlay, ufw rules, cameras"
 arch=(any)
 url="https://github.com/derekross/omamobile"
 license=(MIT)
 depends=(bash python waydroid lxc nftables dnsmasq e2fsprogs systemd)
-optdepends=('ufw: omamobile-waydroid firewall on')
+optdepends=('ufw: omamobile-waydroid firewall on'
+            'python-gobject: the cameras in Android (omamobile-waydroid camera on)'
+            'gst-plugin-libcamera: the cameras in Android'
+            'gst-plugins-base: the cameras in Android (videoconvertscale)'
+            'gst-plugins-good: the cameras in Android (jpegenc, videoflip)')
 backup=(etc/omamobile/waydroid.conf)
 install=omamobile-waydroid.install
 

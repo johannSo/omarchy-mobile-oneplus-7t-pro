@@ -288,8 +288,10 @@ Android, or Android posts "Configure physical keyboard".
   the container. Once s2idle is on by default (SUSPEND-PLAN S8), Android
   apps sync only when the phone is awake. Push through microG holds one
   connection; making it survive sleep is later work with the modem.
-- **Camera:** none for now (the nodes are hidden on purpose). Later through
-  PipeWire and a v4l2loopback bridge, MJPEG, if Android apps really need it.
+- **Camera:** none for now on this phone (the nodes are hidden on purpose).
+  The OnePlus 7T Pro has the v4l2loopback bridge, MJPEG, as foreseen here:
+  [hotdog WAYDROID-CAMERA-PLAN](../hotdog/WAYDROID-CAMERA-PLAN.md). A phone
+  joins by shipping a camera list (`/usr/share/omamobile/waydroid/cameras.conf`).
 
 ## 7. The package (`packages/omamobile-waydroid`, 0.1.0 draft)
 

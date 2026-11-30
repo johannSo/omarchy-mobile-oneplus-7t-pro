@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Back and front cameras in Waydroid, not "external" ones.
+
+Waydroid's vendor image has one camera driver, Android's USB webcam provider
+(android.hardware.camera.provider@2.7-external-service, built from AOSP's
+hardware/interfaces/camera, Apache-2.0). It reports every camera with
+ANDROID_LENS_FACING_EXTERNAL, set as a constant in
+ExternalCameraDevice::initDefaultCharsKeys(). Apps that ask for "the back
+camera" or "the front camera" (CameraX's default selectors, most chat and
+scanner apps) then find none, and the old camera API calls them all front
+cameras. This makes patched copies of the user's own vendor image's files in
+Waydroid's overlay, as omamobile-waydroid-mesa does for Mesa:
+
+  lib/camera.device@3.4-external-impl.so
+      the provider's device library with the facing constant BACK (1): the
+      image's own provider (instance external/0) then shows back cameras.
+      Also in both copies: configureStreams() gives a preview stream
+      (IMPLEMENTATION_DEFINED without the video encoder bit) YV12 buffers.
+      Neither surfaceflinger (Mesa on the Adreno: "Failed to create a valid
+      texture", format 0x32315659) nor Hyprland ("invalid arguments for
+      wl_surface.attach", which disconnects Waydroid's composer and takes
+      Android down) can show YV12 here (2026-11-28). The conditional
+      instructions that pick YV12 become NOPs, so every such stream gets the
+      YCBCR_420_888 the code picks for video, which the provider's output
+      thread fills the same way
+  lib/omamobile-front/camera.device@3.4-external-impl.so
+      the same with FRONT (0), and its config path changed to
+      /vendor/etc/external_camera_front.xml
+  bin/hw/omamobile-camera-front-service
+      the provider's service, registering as external/1 instead of external/0.
+      main() builds the name as a short std::string: "external" loaded from
+      read-only data, then "/0" stored by one instruction, movw r2, #0x302f,
+      which becomes #0x312f ("/1"). Patching the string in read-only data
+      alone changed nothing (the copy registered as external/0, seen on the
+      phone, 2026-11-28)
+  etc/init/omamobile-camera-front.rc
+      starts it with LD_LIBRARY_PATH=/vendor/lib/omamobile-front, so it loads
+      the FRONT library and everything else from /vendor/lib
+  etc/vintf/manifest.xml
+      the image's device manifest with external/1 added to the provider's
+      entry (hwservicemanager registers only declared HALs). A separate
+      fragment doesn't work: libvintf refuses a second entry of the same HAL
+      and major version ("Conflicting major version"), and one refused
+      fragment invalidates the whole device manifest, so no HAL registers
+      and Android doesn't finish booting (seen on the phone, 2026-11-28)
+
+omamobile-waydroid-camera writes the two configs at every start: the back
+provider ignores the front cameras' devices and the front provider the back
+ones, each with its own sensor orientation.
+
+    omamobile-waydroid-camera-hal patch  VENDOR_IMG [OVERLAY_DIR]
+    omamobile-waydroid-camera-hal check  VENDOR_IMG [OVERLAY_DIR]
+    omamobile-waydroid-camera-hal remove [OVERLAY_DIR]
+    omamobile-waydroid-camera-hal status [OVERLAY_DIR]
+
+VENDOR_IMG is read with debugfs, never mounted or changed. OVERLAY_DIR
+defaults to /var/lib/waydroid/overlay/vendor. Each patch is found by its
+instruction pattern, which must occur exactly once with the expected
+neighbours, or nothing is written: a vendor image whose code differs needs
+this script checked. Run it again after every vendor image update
+(omamobile-waydroid camera on does). "check" exits 1, and removes the
+patch, when the image's files are no longer the ones it was made from:
+omamobile-waydroid-camera runs it before every container start, so a
+manifest from an older image never hides a newer image's.
+"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+OVERLAY = "/var/lib/waydroid/overlay/vendor"
+STAMP = "etc/omamobile-camera-hal.json"
+DEVICE_LIB = "lib/camera.device@3.4-external-impl.so"
+FRONT_LIB = "lib/omamobile-front/camera.device@3.4-external-impl.so"
+SERVICE_SRC = "bin/hw/android.hardware.camera.provider@2.7-external-service"
+FRONT_SERVICE = "bin/hw/omamobile-camera-front-service"
+FRONT_RC = "etc/init/omamobile-camera-front.rc"
+MANIFEST = "etc/vintf/manifest.xml"
+FILES = (DEVICE_LIB, FRONT_LIB, FRONT_SERVICE, FRONT_RC, MANIFEST, STAMP)
+# 0.1.7's first version wrote this fragment, which broke Android's manifest
+STALE = ("etc/vintf/manifest/omamobile-camera-front.xml",)
+
+FACING_EXTERNAL, FACING_BACK, FACING_FRONT = 2, 1, 0
+# Thumb-2, in initDefaultCharsKeys():
+#   movs  r1, #5             05 21     the tag's low half (ANDROID_LENS_FACING
+#   movs  r0, #2             02 20      = 0x00080005)
+#   add.w r2, sp, #imm       0d f1 ii 02
+#   strb.w r0, [sp, #imm]    8d f8 ii 00
+#   movt  r1, #8             c0 f2 08 01
+#   ... CameraMetadata::update(tag, &facing, 1)
+FACING_RE = re.compile(rb"\x05\x21\x02\x20\x0d\xf1(.)\x02\x8d\xf8(.)\x00\xc0\xf2\x08\x01", re.S)
+# Thumb-2, in ExternalCameraDeviceSession::configureStreams():
+#   mov.w r0, #0x23           4f f0 23 00   YCBCR_420_888
+#   (one 16-bit instruction)  .. ..
+#   it pl; movwpl r0, #0x5659 58 bf 45 f2 59 60
+#   it pl; movtpl r0, #0x3231 58 bf c3 f2 31 20   YV12 when not a video encoder
+YV12_RE = re.compile(rb"\x4f\xf0\x23\x00(..)\x58\xbf\x45\xf2\x59\x60\x58\xbf\xc3\xf2\x31\x20", re.S)
+NOPS = b"\x00\xbf" + b"\xaf\xf3\x00\x80" + b"\x00\xbf" + b"\xaf\xf3\x00\x80"   # nop; nop.w; nop; nop.w
+CFG_PATH = b"/vendor/etc/external_camera_config.xml\0"
+FRONT_CFG_PATH = b"/vendor/etc/external_camera_front.xml\0"
+INSTANCE = b"external/0\0"
+# Thumb-2: movw r2, #0x302f ("/0") = 43 f2 2f 02, then strh.w r2, [sp, #imm]
+# = ad f8 ii 20; the second halfword's imm3 field (bits 14:12) set to 1 gives
+# #0x312f ("/1")
+INSTANCE_RE = re.compile(rb"\x43\xf2\x2f\x02\xad\xf8(.)\x20", re.S)
+assert len(FRONT_CFG_PATH) <= len(CFG_PATH)
+
+FRONT_RC_TEXT = """# omamobile-waydroid-camera-hal: a second USB-camera provider for the
+# front cameras (instance external/1), loading the FRONT copy of the device
+# library from /vendor/lib/omamobile-front. Same user and groups as the
+# image's own vendor.camera-provider-2-7-ext.
+service vendor.camera-provider-omamobile-front /vendor/bin/hw/omamobile-camera-front-service
+    interface android.hardware.camera.provider@2.4::ICameraProvider external/1
+    interface android.hardware.camera.provider@2.5::ICameraProvider external/1
+    interface android.hardware.camera.provider@2.6::ICameraProvider external/1
+    interface android.hardware.camera.provider@2.7::ICameraProvider external/1
+    class hal
+    user cameraserver
+    group audio camera input drmrpc usb
+    ioprio rt 4
+    capabilities SYS_NICE
+    task_profiles CameraServiceCapacity MaxPerformance
+    setenv LD_LIBRARY_PATH /vendor/lib/omamobile-front
+"""
+HAL_RE = re.compile(r"(?s)<hal format=\"hidl\">\s*<name>android\.hardware\.camera\.provider</name>.*?</hal>")
+
+
+def add_front_instance(manifest):
+    """The device manifest with external/1 next to external/0 in the camera
+    provider's one entry; refused unless that entry is there exactly once."""
+    hals = HAL_RE.findall(manifest)
+    if len(hals) != 1:
+        raise SystemExit(f"{MANIFEST}: the camera provider's entry found {len(hals)} times; not patching")
+    hal = hals[0]
+    if "external/1" in hal:
+        raise SystemExit(f"{MANIFEST}: already declares external/1; not patching")
+    inst = re.search(r"\n([ \t]*)<instance>external/0</instance>\n", hal)
+    fq = re.search(r"\n([ \t]*)<fqname>@([0-9.]+)::ICameraProvider/external/0</fqname>\n", hal)
+    if not inst:
+        raise SystemExit(f"{MANIFEST}: no external/0 instance in the camera provider's entry; not patching")
+    new = hal.replace(inst[0], inst[0] + f"{inst[1]}<instance>external/1</instance>\n", 1)
+    if fq:
+        new = new.replace(fq[0], fq[0] + f"{fq[1]}<fqname>@{fq[2]}::ICameraProvider/external/1</fqname>\n", 1)
+    return manifest.replace(hal, new, 1)
+
+
+def dump(image, src, dest):
+    r = subprocess.run(["debugfs", "-R", f"dump /{src} {dest}", image], capture_output=True, text=True)
+    return r.returncode == 0 and os.path.exists(dest) and os.path.getsize(dest) > 0
+
+
+def is_arm32(data):
+    return data[:4] == b"\x7fELF" and data[4] == 1 and int.from_bytes(data[18:20], "little") == 40
+
+
+def find_once(data, needle, what):
+    at, hits = data.find(needle), []
+    while at >= 0:
+        hits.append(at)
+        at = data.find(needle, at + 1)
+    if len(hits) != 1:
+        raise SystemExit(f"{what}: found {len(hits)} times, expected once; not patching")
+    return hits[0]
+
+
+def patch_facing(data, facing, what):
+    hits = list(FACING_RE.finditer(data))
+    if len(hits) != 1:
+        raise SystemExit(f"{what}: the lens facing code found {len(hits)} times, expected once; not patching")
+    m = hits[0]
+    if m[1] != m[2]:
+        raise SystemExit(f"{what}: the facing value's stack slot differs between its store and its use")
+    out = bytearray(data)
+    out[m.start() + 2] = facing          # movs r0, #facing
+    return out, m.start() + 2
+
+
+def patch_preview_format(data, what):
+    hits = list(YV12_RE.finditer(data))
+    if len(hits) != 1:
+        raise SystemExit(f"{what}: the preview format choice found {len(hits)} times, expected once; not patching")
+    out = bytearray(data)
+    at = hits[0].start() + 6
+    out[at:at + len(NOPS)] = NOPS
+    return out, at
+
+
+def write(path, data, mode, uid=0, gid=0):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(data if isinstance(data, (bytes, bytearray)) else data.encode())
+    os.chmod(tmp, mode)
+    if os.geteuid() == 0:
+        os.chown(tmp, uid, gid)
+    os.replace(tmp, path)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def patch(image, outdir):
+    if not shutil.which("debugfs"):
+        raise SystemExit("debugfs (e2fsprogs) is needed")
+    with tempfile.TemporaryDirectory() as tmp:
+        lib, svc, man = originals(image, tmp)
+    if not is_arm32(lib) or not is_arm32(svc):
+        raise SystemExit("the provider is not the 32-bit ARM build this patch knows")
+    yuv, fmt_at = patch_preview_format(lib, DEVICE_LIB)
+    back, at = patch_facing(bytes(yuv), FACING_BACK, DEVICE_LIB)
+    front, _ = patch_facing(bytes(yuv), FACING_FRONT, DEVICE_LIB)
+    cfg = find_once(front, CFG_PATH, f"{DEVICE_LIB}: the config path")
+    front[cfg:cfg + len(CFG_PATH)] = FRONT_CFG_PATH + b"\0" * (len(CFG_PATH) - len(FRONT_CFG_PATH))
+    find_once(svc, INSTANCE, f"{SERVICE_SRC}: the instance name")      # the image we know
+    hits = list(INSTANCE_RE.finditer(svc))
+    if len(hits) != 1:
+        raise SystemExit(f"{SERVICE_SRC}: the instance name's movw found {len(hits)} times, expected once; not patching")
+    svc2 = bytearray(svc)
+    svc2[hits[0].start() + 3] = 0x12                   # movw r2, #0x312f: "/1"
+    j = lambda p: os.path.join(outdir, p)
+    write(j(DEVICE_LIB), back, 0o644)
+    write(j(FRONT_LIB), front, 0o644)
+    write(j(FRONT_SERVICE), svc2, 0o755, 0, 2000)   # root:shell, as in the image
+    new_man = add_front_instance(man.decode())
+    write(j(FRONT_RC), FRONT_RC_TEXT, 0o644)
+    write(j(MANIFEST), new_man, 0o644)
+    for p in STALE:
+        if os.path.exists(j(p)):
+            os.unlink(j(p))
+    stamp = {"image_lib_sha256": sha(lib), "image_service_sha256": sha(svc), "image_manifest_sha256": sha(man),
+             "facing_offset": at, "preview_format_offset": fmt_at, "files": {p: sha(open(j(p), "rb").read()) for p in FILES if p != STAMP}}
+    write(j(STAMP), json.dumps(stamp, indent=1) + "\n", 0o644)
+    print(f"{j(DEVICE_LIB)}: back (facing at {at:#x}), previews in YCBCR_420_888 (at {fmt_at:#x})")
+    print(f"{j(FRONT_LIB)}: front, config {FRONT_CFG_PATH[:-1].decode()}")
+    print(f"{j(FRONT_SERVICE)}: instance external/1")
+    print(f"{j(FRONT_RC)}; {j(MANIFEST)}: external/1 declared")
+
+
+def originals(image, tmp):
+    """The image's provider library, service and device manifest."""
+    got = []
+    for i, src in enumerate((DEVICE_LIB, SERVICE_SRC, MANIFEST)):
+        dest = os.path.join(tmp, str(i))
+        if not dump(image, src, dest):
+            raise SystemExit(f"{image}: no /vendor/{src}")
+        got.append(open(dest, "rb").read())
+    return got
+
+
+def check(image, outdir):
+    """True when the patch is in place and made from IMAGE's files; when it
+    is in place but IMAGE changed, remove it (one provider, all external)."""
+    stamp = installed(outdir)
+    if not stamp:
+        return False
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            lib, svc, man = originals(image, tmp)
+        except SystemExit as e:
+            print(e, file=sys.stderr)
+            lib = svc = man = b""
+    if (sha(lib), sha(svc), sha(man)) == (stamp.get("image_lib_sha256"), stamp.get("image_service_sha256"),
+                                          stamp.get("image_manifest_sha256")):
+        return True
+    print("the vendor image changed since the provider patch: removing it "
+          "(omamobile-waydroid camera on makes it again)", file=sys.stderr)
+    remove(outdir)
+    return False
+
+
+def installed(outdir):
+    """The stamp, if every file it lists is in place and unchanged."""
+    try:
+        stamp = json.load(open(os.path.join(outdir, STAMP)))
+        for p, h in stamp["files"].items():
+            if sha(open(os.path.join(outdir, p), "rb").read()) != h:
+                return None
+        return stamp
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def remove(outdir):
+    for p in FILES + STALE:
+        try:
+            os.unlink(os.path.join(outdir, p))
+            print(f"removed {os.path.join(outdir, p)}")
+        except FileNotFoundError:
+            pass
+    try:
+        os.rmdir(os.path.join(outdir, os.path.dirname(FRONT_LIB)))
+    except OSError:
+        pass
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] == ["patch"] and len(a) in (2, 3):
+        patch(a[1], a[2] if len(a) == 3 else OVERLAY)
+    elif a[:1] == ["check"] and len(a) in (2, 3):
+        sys.exit(0 if check(a[1], a[2] if len(a) == 3 else OVERLAY) else 1)
+    elif a[:1] == ["remove"] and len(a) in (1, 2):
+        remove(a[1] if len(a) == 2 else OVERLAY)
+    elif a[:1] == ["status"] and len(a) in (1, 2):
+        s = installed(a[1] if len(a) == 2 else OVERLAY)
+        print("back and front providers: installed" if s else "back and front providers: not installed (all external)")
+        sys.exit(0 if s else 1)
+    else:
+        raise SystemExit(__doc__.split("\n\n")[4])
+
+
+if __name__ == "__main__":
+    main()

@@ -14,6 +14,13 @@ CAP_SYS_ADMIN, so it could also make a block device node for the UFS and
 undo the storage guard's read-only flag. lxc-omamobile.conf denies every
 block device through the cgroup2 device controller.
 
+Cameras: on a phone whose device package ships a camera list
+(/usr/share/omamobile/waydroid/cameras.conf), omamobile-waydroid-camera makes
+v4l2loopback devices for Android, and "config" includes the LXC file it
+writes (CAMERA_INCLUDE). "verify" refuses that file unless every line binds
+or allows one of those loopback devices, by the numbers sysfs gives now:
+never a CAMSS, sensor or other video node.
+
   omamobile-waydroid-harden patch  [ROOT]  patch Waydroid's Python (pacman hook)
   omamobile-waydroid-harden config [ROOT]  fix the generated LXC config (before
                                            each container start)
@@ -26,6 +33,7 @@ expected text is missing (a new Waydroid version needs this script checked).
 """
 import os
 import re
+import subprocess
 import sys
 
 TAG = "# omamobile-waydroid: "
@@ -33,6 +41,15 @@ LXC_PY = "usr/lib/waydroid/tools/helpers/lxc.py"
 MANAGER_PY = "usr/lib/waydroid/tools/actions/container_manager.py"
 LXC_DIR = "var/lib/waydroid/lxc/waydroid"
 INCLUDE = "lxc.include = /usr/share/omamobile-waydroid/lxc-omamobile.conf"
+CAMERA_FILE = "var/lib/omamobile-waydroid/lxc-camera.conf"
+CAMERA_INCLUDE = "lxc.include = /" + CAMERA_FILE
+CAMERA_LISTS = ("etc/omamobile/waydroid-cameras.conf", "usr/share/omamobile/waydroid/cameras.conf")
+CAMERA_TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "omamobile-waydroid-camera")
+
+
+def cameras_wanted(root):
+    """A camera list exists: the device package opted in (or the owner)."""
+    return any(os.path.exists(os.path.join(root, p)) for p in CAMERA_LISTS)
 
 # (file, exact text, what it does)
 CUTS = [
@@ -123,6 +140,19 @@ def config(root):
         with open(conf, "a") as fh:
             fh.write(("" if s.endswith("\n") else "\n") + INCLUDE + "\n")
         print(f"{conf}: added the omamobile device rules")
+    if cameras_wanted(root):
+        # LXC refuses an include that doesn't exist: an empty one until
+        # omamobile-waydroid-camera writes its devices
+        cam = os.path.join(root, CAMERA_FILE)
+        if not os.path.exists(cam):
+            os.makedirs(os.path.dirname(cam), exist_ok=True)
+            with open(cam, "w") as fh:
+                fh.write("# omamobile-waydroid-camera has not run: no camera devices\n")
+        s = open(conf).read()
+        if CAMERA_INCLUDE not in s.splitlines():
+            with open(conf, "a") as fh:
+                fh.write(("" if s.endswith("\n") else "\n") + CAMERA_INCLUDE + "\n")
+            print(f"{conf}: added the camera devices' include")
     return True
 
 
@@ -146,6 +176,13 @@ def verify(root):
     for name in GENERATED:
         for n, l in open_allows(os.path.join(d, name)):
             print(f"FAIL {os.path.join(d, name)}:{n}: a device allow rule, which Waydroid never writes: {l}")
+            ok = False
+    if os.path.exists(conf) and CAMERA_INCLUDE in open(conf).read().splitlines():
+        cam = os.path.join(root, CAMERA_FILE)
+        if not os.path.exists(cam):
+            print(f"FAIL {cam}: included but missing (LXC would not start)")
+            ok = False
+        elif subprocess.run([sys.executable, "-I", CAMERA_TOOL, "lxc-verify", cam]).returncode != 0:
             ok = False
     if ok:
         print("ok    Waydroid hardened")

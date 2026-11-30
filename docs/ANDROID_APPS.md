@@ -6,8 +6,10 @@ Omamobile has no Android underneath. Android apps run in
 LXC container that shares the phone's kernel. Each Android app opens as its
 own Hyprland window and starts from our launcher. It renders on the phone's
 GPU, plays sound through PipeWire and reaches the network behind ufw. Android
-never gets the phone's hardware: no block devices, no debugfs, no cameras,
-no `/dev/snd`.
+never gets the phone's hardware: no block devices, no debugfs, no camera
+nodes, no `/dev/snd`. On a phone whose device package lists its cameras
+(the OnePlus 7T Pro), `omamobile-waydroid camera on` gives Android the
+cameras as finished pictures instead, through devices of their own (§6).
 
 **Status: runs on the OnePlus 7T Pro (2026-11-05); on the Pixel 7 Pro the
 container and the session have started (2026-11-10).** On the 7T Pro, with
@@ -203,8 +205,18 @@ sudo systemctl stop waydroid-container
   buttons.
 - **Keyboard:** our on-screen keyboard doesn't open over Android text
   fields. Android's own keyboard opens inside the app's window instead.
-- **Camera, sensors, phone calls, SMS:** none inside Android. The camera
-  nodes are hidden on purpose, and the window follows the shell's rotation.
+- **Camera:** on the OnePlus 7T Pro, `sudo omamobile-waydroid camera on`,
+  then restart the container: the three back cameras and the pop-up appear
+  in Android as back and front cameras (MJPEG 1280x960 through v4l2loopback,
+  [WAYDROID-CAMERA-PLAN](../device/hotdog/WAYDROID-CAMERA-PLAN.md)). It
+  needs Waydroid's single-window mode (`MULTI_WINDOWS=false` in
+  `/etc/omamobile/waydroid.conf`, then `sudo omamobile-waydroid props`): in
+  multi-window mode a camera preview, or any video drawn straight to the
+  screen, crashes Waydroid's display. It also needs the v4l2loopback module
+  for the running kernel (`tools/build-v4l2loopback`). Other phones: none;
+  their camera nodes stay hidden.
+- **Sensors, phone calls, SMS:** none inside Android, and the window
+  follows the shell's rotation.
 - **Background apps:** the container freezes when no Android window is
   visible, and Android's alarms can't wake the phone. Notifications arrive
   only while Android runs and the phone is awake.

@@ -1,0 +1,37 @@
+From: Omamobile
+Subject: [PATCH] v4l2loopback: size MJPEG and JPEG buffers at two bytes a pixel
+
+v4l2loopback sizes the buffers of compressed formats from the format
+table's depth, 32 bits a pixel for MJPEG and JPEG, and ignores the
+sizeimage a writer asks for. Android's USB camera provider
+(ExternalCameraDeviceSession::configureV4l2StreamLocked, AOSP
+hardware/interfaces camera/device/3.4) refuses a buffer larger than
+width * height * 2 ("V4L2 buffer size: 4915200 looks invalid. Expected
+maximum size: 2457600" at 1280x960, Waydroid on the OnePlus 7T Pro,
+2026-11-28), so no stream could start. Two bytes a pixel is that maximum
+and still far above a JPEG frame (30-100 KB at 1280x960, quality 85), and
+it halves the memory the buffers take.
+
+Used by tools/build-v4l2loopback (the Waydroid cameras,
+device/hotdog/WAYDROID-CAMERA-PLAN.md).
+---
+--- a/v4l2loopback_formats.h
++++ b/v4l2loopback_formats.h
+@@ -318,7 +318,7 @@
+ 	{
+ 		.name = "Motion-JPEG",
+ 		.fourcc = V4L2_PIX_FMT_MJPEG,
+-		.depth = 32,
++		.depth = 16, /* omamobile: see the patch header */
+ 		.flags = FORMAT_FLAGS_COMPRESSED,
+ 	},
+ #endif /* V4L2_PIX_FMT_MJPEG */
+@@ -326,7 +326,7 @@
+ 	{
+ 		.name = "JFIF JPEG",
+ 		.fourcc = V4L2_PIX_FMT_JPEG,
+-		.depth = 32,
++		.depth = 16, /* omamobile: see the patch header */
+ 		.flags = FORMAT_FLAGS_COMPRESSED,
+ 	},
+ #endif /* V4L2_PIX_FMT_JPEG */

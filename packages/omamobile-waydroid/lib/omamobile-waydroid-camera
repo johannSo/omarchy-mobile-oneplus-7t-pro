@@ -1,0 +1,793 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""The phone's cameras inside Waydroid (device/hotdog/WAYDROID-CAMERA-PLAN.md).
+
+Waydroid's vendor image has one camera driver: Android's USB webcam provider
+(android.hardware.camera.provider@2.7-external-service). It reads MJPEG from
+/dev/video* nodes, each with one fixed frame size and frame rate. Our camera
+nodes are raw Bayer from CAMSS and need libcamera's software ISP, so Android
+never sees them (omamobile-waydroid-harden). Instead this bridge makes one
+v4l2loopback device per camera, holds its writing end with a fixed MJPEG
+format, and starts the real camera through libcamera (GStreamer) only while
+Android streams from that device. v4l2loopback tells the writer when a reader
+starts or stops streaming (its CLIENT_USAGE event), so nothing runs while no
+Android app uses a camera, and the front camera's pop-up only rises then
+(omamobile-hotdog-popup follows the front sensor).
+
+  omamobile-waydroid-camera run          the service: make the devices, write
+                                         the LXC include and Android's camera
+                                         config, serve until stopped
+  omamobile-waydroid-camera check-conf   read-only: parse the camera list
+  omamobile-waydroid-camera android-conf [LIST [split]]
+                                         print Android's camera config(s); "split"
+                                         as with the back and front providers
+  omamobile-waydroid-camera media-profiles [LIST]
+                                         print the media profiles it writes
+  omamobile-waydroid-camera pipeline NAME [LIST [split]]
+                                         print the GStreamer pipeline of one camera
+                                         (to try it by hand with gst-launch-1.0)
+  omamobile-waydroid-camera lxc-verify FILE
+                                         exit 1 unless FILE only binds and
+                                         allows our own loopback devices
+
+The camera list comes from the device package (/usr/share/omamobile/waydroid/
+cameras.conf); /etc/omamobile/waydroid-cameras.conf replaces it whole. With
+neither, the service does nothing (its unit's condition), so other phones are
+unchanged.
+
+The devices exist only while the service runs, and only Android may open
+them: root and Android's camera group (AID_CAMERA, gid 1006: the container is
+privileged, so its ids are the host's), mode 0660.
+"""
+import configparser
+import fcntl
+import glob
+import os
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+CONF_PATHS = ("/etc/omamobile/waydroid-cameras.conf", "/usr/share/omamobile/waydroid/cameras.conf")
+LXC_FILE = "/var/lib/omamobile-waydroid/lxc-camera.conf"
+OVERLAY = "/var/lib/waydroid/overlay/vendor"
+ANDROID_CONF = "etc/external_camera_config.xml"        # the image's provider (external/0)
+ANDROID_FRONT_CONF = "etc/external_camera_front.xml"   # omamobile-waydroid-camera-hal's (external/1)
+HAL_STAMP = "etc/omamobile-camera-hal.json"
+# Waydroid's libmedia looks for its media profiles in product/etc, odm_extra/etc,
+# vendor_extra/etc and odm/etc only, never vendor/etc (strace of cameraserver,
+# 2026-11-28), so the image's own file is never read and Android falls back to
+# built-in profiles whose video encoders stop at 352x288. Camera1 (the old
+# API, Open Camera's default) then finds no video size it may offer and
+# refuses every camera ("generated preview size list is empty"). /odm/etc is
+# /vendor/odm/etc, so the overlay can put a file there.
+MEDIA_PROFILES = "odm/etc/media_profiles_V1_0.xml"
+MODULE_DIRS = ("/var/lib/omamobile/modules",)
+LABEL_PREFIX = "Omamobile Waydroid "
+AID_CAMERA = 1006
+VIDEO_MAJOR = 81
+SYS_V4L = "/sys/class/video4linux"
+
+# --- ioctls (arm64 / LP64 layouts) -------------------------------------------
+
+
+def _ioc(d, t, nr, size):
+    return (d << 30) | (size << 16) | (ord(t) << 8) | nr
+
+
+IOW, IOR, IOWR = 1, 2, 3
+VIDIOC_QUERYCAP = _ioc(IOR, "V", 0, 104)
+VIDIOC_S_FMT = _ioc(IOWR, "V", 5, 208)
+VIDIOC_S_PARM = _ioc(IOWR, "V", 22, 204)
+VIDIOC_S_CTRL = _ioc(IOWR, "V", 28, 8)
+VIDIOC_DQEVENT = _ioc(IOR, "V", 89, 136)
+VIDIOC_SUBSCRIBE_EVENT = _ioc(IOW, "V", 90, 32)
+LOOP_CONFIG = "<ii32sIIIIiiii"          # struct v4l2_loopback_config, 72 bytes
+CTL_ADD = _ioc(IOW, "~", 1, struct.calcsize(LOOP_CONFIG))
+CTL_REMOVE = _ioc(IOW, "~", 2, 4)
+CTL_QUERY = _ioc(IOWR, "~", 3, struct.calcsize(LOOP_CONFIG))
+BUF_TYPE_VIDEO_OUTPUT = 2
+FIELD_NONE = 1
+COLORSPACE_JPEG = 7
+PIX_FMT_MJPEG = struct.unpack("<I", b"MJPG")[0]
+CID_KEEP_FORMAT = 0x00980900 | 0xF000
+EVENT_CLIENT_USAGE = 0x08000000 + 0x08E00000 + 1
+EVENT_SUB_FL_SEND_INITIAL = 1
+FLIPS = ("none", "rotate-180", "horizontal-flip", "vertical-flip", "clockwise", "counterclockwise",
+         "upper-left-diagonal", "upper-right-diagonal")
+
+
+def log(msg):
+    print(f"omamobile-waydroid-camera: {msg}", file=sys.stderr, flush=True)
+
+
+# --- configuration ------------------------------------------------------------
+
+
+def size(text, what):
+    m = re.fullmatch(r"\s*(\d+)x(\d+)\s*", text or "")
+    if not m:
+        raise ValueError(f"{what}: expected WIDTHxHEIGHT, not {text!r}")
+    w, h = int(m[1]), int(m[2])
+    if not (16 <= w <= 8192 and 16 <= h <= 8192) or w % 2 or h % 2:
+        raise ValueError(f"{what}: {w}x{h} is out of range or odd")
+    return w, h
+
+
+def load_conf(path=None):
+    """(globals, [camera dicts]) from the first camera list that exists."""
+    paths = (path,) if path else CONF_PATHS
+    for p in paths:
+        if os.path.exists(p):
+            break
+    else:
+        raise FileNotFoundError("no camera list (" + ", ".join(paths) + ")")
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.read(p)
+    g = cp["waydroid"] if cp.has_section("waydroid") else {}
+    out_w, out_h = size(g.get("size", "1280x960"), "[waydroid] size")
+    fps = int(g.get("fps", "30"))
+    if not 1 <= fps <= 60:
+        raise ValueError("[waydroid] fps must be 1-60")
+    quality = int(g.get("jpeg_quality", "85"))
+    if not 10 <= quality <= 100:
+        raise ValueError("[waydroid] jpeg_quality must be 10-100")
+    first_nr = int(g.get("first_video_nr", "60"))
+    if not 0 <= first_nr <= 200:
+        raise ValueError("[waydroid] first_video_nr must be 0-200")
+    orientation = int(g.get("orientation", "90"))
+    front_orientation = int(g.get("front_orientation", "270"))
+    if orientation not in (0, 90, 180, 270) or front_orientation not in (0, 90, 180, 270):
+        raise ValueError("[waydroid] orientation and front_orientation must be 0, 90, 180 or 270")
+    gl = {"size": (out_w, out_h), "fps": fps, "quality": quality,
+          "orientation": orientation, "front_orientation": front_orientation, "path": p}
+    cams = []
+    for i, name in enumerate(s for s in cp.sections() if s != "waydroid"):
+        c = cp[name]
+        if not re.fullmatch(r"[a-z0-9-]{1,16}", name):
+            raise ValueError(f"[{name}]: camera names are 1-16 of a-z, 0-9 and -")
+        lid = c.get("libcamera", "").strip()
+        if not lid or '"' in lid or "\\" in lid:
+            raise ValueError(f"[{name}] libcamera: missing or has quotes")
+        flip = c.get("flip", "none").strip()
+        if flip not in FLIPS:
+            raise ValueError(f"[{name}] flip: one of {', '.join(FLIPS)}")
+        facing = c.get("facing", "back").strip()
+        if facing not in ("back", "front"):
+            raise ValueError(f"[{name}] facing: back or front")
+        cams.append({
+            "name": name,
+            "libcamera": lid,
+            "source": size(c.get("source"), f"[{name}] source"),
+            "size": size(c.get("size"), f"[{name}] size") if c.get("size") else (out_w, out_h),
+            "flip": flip,
+            "facing": facing,
+            "nr": first_nr + i,
+            "label": (LABEL_PREFIX + name)[:31],
+        })
+    if not cams:
+        raise ValueError(f"{p}: no cameras")
+    if len(cams) > 8:
+        raise ValueError(f"{p}: at most 8 cameras")
+    return gl, cams
+
+
+# --- Android's camera config --------------------------------------------------
+
+
+# videoflip methods as (quarter turns clockwise, mirrored left-right first)
+TRANSFORMS = {"none": (0, False), "clockwise": (1, False), "rotate-180": (2, False),
+              "counterclockwise": (3, False), "horizontal-flip": (0, True),
+              "vertical-flip": (2, True), "upper-left-diagonal": (3, True),
+              "upper-right-diagonal": (1, True)}
+
+
+def turned(flip, degrees):
+    """FLIP followed by a clockwise turn of DEGREES (a multiple of 90)."""
+    q, mirror = TRANSFORMS[flip]
+    want = ((q + degrees // 90) % 4, mirror)
+    return next(k for k, v in TRANSFORMS.items() if v == want)
+
+
+def effective_flips(gl, cams, split):
+    """Each camera's flip as configured for its own provider. With one
+    provider a front camera is shown under the back cameras' orientation, so
+    it gets the difference as an extra turn."""
+    delta = (gl["front_orientation"] - gl["orientation"]) % 360
+    for c in cams:
+        c["effective_flip"] = c["flip"] if split or c["facing"] == "back" else turned(c["flip"], delta)
+
+
+def android_confs(gl, cams, split):
+    """{overlay path: XML} for Android's USB camera provider(s). Without
+    omamobile-waydroid-camera-hal's patch one provider takes every camera
+    (all "external"); with it, the image's provider (now BACK) skips the front
+    cameras and the second provider (FRONT) skips the back ones."""
+    if not split:
+        return {ANDROID_CONF: android_conf(gl, cams, [], gl["orientation"])}
+    front = [c for c in cams if c["facing"] == "front"]
+    back = [c for c in cams if c["facing"] == "back"]
+    return {ANDROID_CONF: android_conf(gl, cams, front, gl["orientation"]),
+            ANDROID_FRONT_CONF: android_conf(gl, cams, back, gl["front_orientation"])}
+
+
+def android_conf(gl, cams, ignored, orientation):
+    """One provider's config. One FpsList row per distinct size; the provider
+    takes the first row at least as large. ignored: cameras whose devices this
+    provider leaves to the other one (by video number)."""
+    sizes = sorted({c["size"] for c in cams})
+    rows = "\n".join(
+        f'            <Limit width="{w}" height="{h}" fpsBound="{float(gl["fps"]):.1f}" />'
+        for w, h in sizes)
+    biggest = max(w * h for w, h in sizes)
+    ids = "".join(f"            <id>{c['nr']}</id>\n" for c in ignored)
+    return f"""<?xml version="1.0" encoding="utf-8"?>
+<!-- Written by omamobile-waydroid-camera from {gl["path"]}: the
+     phone's cameras through v4l2loopback (MJPEG). Regenerated at each start. -->
+<ExternalCamera>
+    <Provider>
+        <ignore>
+{ids}        </ignore>
+    </Provider>
+    <Device>
+        <MaxJpegBufferSize bytes="{max(3 << 20, biggest * 3 // 2)}"/>
+        <NumVideoBuffers count="4"/>
+        <NumStillBuffers count="2"/>
+        <FpsList>
+{rows}
+        </FpsList>
+        <Orientation degree="{orientation}"/>
+    </Device>
+</ExternalCamera>
+"""
+
+
+def media_profiles(gl, cams):
+    """media_profiles_V1_0.xml for Android's MediaProfiles: video encoders up
+    to the cameras' size (Camera1 lists only preview and video sizes within
+    it, by area) and a high and low profile at that size for every camera
+    (API1 ids 0..n-1). The parser checks each attribute by its position, so
+    the order here is the one MediaProfiles.cpp expects."""
+    w = max(c["size"][0] for c in cams)
+    h = max(c["size"][1] for c in cams)
+    fps = gl["fps"]
+    rate = max(2_000_000, w * h * fps // 5)        # about 7 Mbit/s at 1280x960@30
+    out = ['<?xml version="1.0" encoding="utf-8"?>',
+           f'<!-- Written by omamobile-waydroid-camera from {gl["path"]}. Regenerated at each start. -->',
+           "<MediaSettings>"]
+    for i in range(len(cams)):
+        out.append(f'    <CamcorderProfiles cameraId="{i}">')
+        for q in ("high", "low"):
+            out += [f'        <EncoderProfile quality="{q}" fileFormat="mp4" duration="60">',
+                    f'            <Video codec="h264" bitRate="{rate}" width="{w}" height="{h}" frameRate="{fps}" />',
+                    '            <Audio codec="aac" bitRate="96000" sampleRate="48000" channels="1" />',
+                    '        </EncoderProfile>']
+        out += ['        <ImageEncoding quality="95" />', '        <ImageEncoding quality="80" />',
+                '        <ImageEncoding quality="70" />', '        <ImageDecoding memCap="20000000" />',
+                "    </CamcorderProfiles>"]
+    out += ['    <EncoderOutputFileFormat name="3gp" />', '    <EncoderOutputFileFormat name="mp4" />',
+            f'    <VideoEncoderCap name="h264" enabled="true" minBitRate="64000" maxBitRate="{2 * rate}"'
+            f' minFrameWidth="176" maxFrameWidth="{w}" minFrameHeight="144" maxFrameHeight="{h}"'
+            f' minFrameRate="15" maxFrameRate="{fps}" />',
+            '    <AudioEncoderCap name="aac" enabled="true" minBitRate="8000" maxBitRate="96000"'
+            ' minSampleRate="8000" maxSampleRate="48000" minChannels="1" maxChannels="1" />',
+            '    <AudioEncoderCap name="amrwb" enabled="true" minBitRate="6600" maxBitRate="23050"'
+            ' minSampleRate="16000" maxSampleRate="16000" minChannels="1" maxChannels="1" />',
+            '    <AudioEncoderCap name="amrnb" enabled="true" minBitRate="5525" maxBitRate="12200"'
+            ' minSampleRate="8000" maxSampleRate="8000" minChannels="1" maxChannels="1" />',
+            '    <VideoDecoderCap name="wmv" enabled="false" />',
+            '    <AudioDecoderCap name="wma" enabled="false" />',
+            "</MediaSettings>"]
+    return "\n".join(out) + "\n"
+
+
+# --- LXC include ----------------------------------------------------------------
+
+
+def sys_dev(nr):
+    """(major, minor) of /dev/video<nr> from sysfs, or None."""
+    try:
+        ma, mi = open(f"{SYS_V4L}/video{nr}/dev").read().split(":")
+        return int(ma), int(mi)
+    except (OSError, ValueError):
+        return None
+
+
+def is_ours(nr, root=""):
+    """True if video<nr> is a v4l2loopback device carrying our label: a
+    virtual device (never a platform camera node) whose name we set."""
+    base = f"{root}{SYS_V4L}/video{nr}"
+    try:
+        name = open(f"{base}/name").read().strip()
+        real = os.path.realpath(base)
+    except OSError:
+        return False
+    return name.startswith(LABEL_PREFIX) and "/devices/virtual/video4linux/" in real
+
+
+def lxc_text(cams):
+    lines = ["# Written by omamobile-waydroid-camera: Android's camera devices",
+             "# (v4l2loopback, ours only). omamobile-waydroid-harden verify checks it."]
+    for c in cams:
+        dev = sys_dev(c["nr"])
+        if not dev or not is_ours(c["nr"]):
+            continue
+        lines.append(f"lxc.mount.entry = /dev/video{c['nr']} dev/video{c['nr']} none bind,create=file,optional 0 0")
+        lines.append(f"lxc.cgroup2.devices.allow = c {dev[0]}:{dev[1]} rwm")
+    return "\n".join(lines) + "\n"
+
+
+MOUNT_RE = re.compile(r"^lxc\.mount\.entry = /dev/video(\d+) dev/video(\d+) none bind,create=file,optional 0 0$")
+ALLOW_RE = re.compile(r"^lxc\.cgroup2\.devices\.allow = c (\d+):(\d+) rwm$")
+
+
+def lxc_verify(path, root=""):
+    """Every line a comment, a bind of one of our loopback nodes, or an allow
+    for exactly that node's numbers (read from sysfs now)."""
+    ok = True
+    if not os.path.exists(path):
+        return True
+    ours = {}
+    for d in glob.glob(f"{root}{SYS_V4L}/video*"):
+        nr = int(d.rsplit("video", 1)[1]) if d.rsplit("video", 1)[1].isdigit() else None
+        if nr is None or not is_ours(nr, root):
+            continue
+        try:
+            ma, mi = open(f"{d}/dev").read().split(":")
+            ours[(int(ma), int(mi))] = nr
+        except (OSError, ValueError):
+            pass
+    for n, line in enumerate(open(path), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = MOUNT_RE.match(line)
+        if m and m[1] == m[2] and int(m[1]) in ours.values():
+            continue
+        m = ALLOW_RE.match(line)
+        if m and int(m[1]) == VIDEO_MAJOR and (int(m[1]), int(m[2])) in ours:
+            continue
+        print(f"FAIL {path}:{n}: not one of our camera devices: {line}")
+        ok = False
+    return ok
+
+
+def write_atomic(path, text, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        fh.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+# --- v4l2loopback ---------------------------------------------------------------
+
+
+def load_module():
+    if os.path.exists("/dev/v4l2loopback"):
+        return
+    if subprocess.run(["modprobe", "-q", "v4l2loopback", "devices=0"]).returncode == 0:
+        pass
+    else:
+        rel = os.uname().release
+        for d in MODULE_DIRS:
+            ko = f"{d}/{rel}/v4l2loopback.ko"
+            if os.path.exists(ko):
+                subprocess.run(["modprobe", "-q", "videodev"], check=False)
+                subprocess.run(["insmod", ko, "devices=0"], check=True)
+                break
+        else:
+            raise SystemExit("omamobile-waydroid-camera: no v4l2loopback module for "
+                             f"{rel} (modprobe, or {MODULE_DIRS[0]}/{rel}/v4l2loopback.ko)")
+    for _ in range(50):
+        if os.path.exists("/dev/v4l2loopback"):
+            return
+        time.sleep(0.1)
+    raise SystemExit("omamobile-waydroid-camera: /dev/v4l2loopback did not appear")
+
+
+def ctl_add(nr, label, w, h):
+    cfg = struct.pack(LOOP_CONFIG, nr, nr, label.encode()[:31], w, w, h, h,
+                      4,        # max_buffers: the provider asks for 4
+                      8,        # max_openers: our writer, the provider and its sessions, probes
+                      0,        # debug
+                      0)        # announce_all_caps 0: exclusive caps
+    with open("/dev/v4l2loopback", "rb", buffering=0) as ctl:
+        buf = bytearray(cfg)
+        return fcntl.ioctl(ctl, CTL_ADD, buf)
+
+
+def ctl_remove(nr):
+    try:
+        with open("/dev/v4l2loopback", "rb", buffering=0) as ctl:
+            fcntl.ioctl(ctl, CTL_REMOVE, nr)
+    except OSError as e:
+        log(f"video{nr}: remove failed: {e}")
+
+
+def wait_node(nr, timeout=5.0):
+    path = f"/dev/video{nr}"
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if os.path.exists(path) and sys_dev(nr) == divmod_dev(os.stat(path).st_rdev):
+            return path
+        time.sleep(0.05)
+    raise SystemExit(f"omamobile-waydroid-camera: {path} did not appear")
+
+
+def divmod_dev(rdev):
+    return os.major(rdev), os.minor(rdev)
+
+
+def secure_node(path):
+    """root:1006 (Android's camera group), 0660, no ACL. The udev rule of
+    this package (72-omamobile-waydroid-camera.rules) sets the same when the
+    node appears and keeps the seat's uaccess ACL off it; this waits for udev
+    to finish and makes sure, so the desktop session can't read Android's
+    camera devices or feed them frames."""
+    subprocess.run(["udevadm", "settle", "--timeout=5"], check=False)
+    st = os.stat(path)
+    if not (st.st_mode & 0o170000) == 0o020000 or os.major(st.st_rdev) != VIDEO_MAJOR:
+        raise SystemExit(f"omamobile-waydroid-camera: {path} is not a video node")
+    os.chown(path, 0, AID_CAMERA)
+    os.chmod(path, 0o660)
+    for attr in ("system.posix_acl_access", "system.posix_acl_default"):
+        try:
+            os.removexattr(path, attr)
+        except OSError:
+            pass
+    st = os.stat(path)
+    try:
+        acl = "system.posix_acl_access" in os.listxattr(path)
+    except OSError:
+        acl = False
+    if (st.st_uid, st.st_gid, st.st_mode & 0o7777, acl) != (0, AID_CAMERA, 0o660, False):
+        raise SystemExit(f"omamobile-waydroid-camera: {path}: could not restrict it to Android's camera group")
+
+
+class Writer:
+    """The writing end of one loopback device, with its format locked."""
+
+    def __init__(self, path, w, h, fps):
+        self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        fmt = bytearray(208)
+        struct.pack_into("<I", fmt, 0, BUF_TYPE_VIDEO_OUTPUT)
+        # v4l2_pix_format at offset 8: width height pixelformat field
+        # bytesperline sizeimage colorspace
+        # sizeimage is left to v4l2loopback, which ignores ours: with
+        # tools/v4l2loopback/0001-* it is 2 bytes a pixel for MJPEG, the
+        # largest buffer Android's provider accepts (as released, 4 bytes,
+        # and the provider refused to stream); 4 buffers of 2.4 MB at 1280x960
+        struct.pack_into("<7I", fmt, 8, w, h, PIX_FMT_MJPEG, FIELD_NONE, 0, 0, COLORSPACE_JPEG)
+        fcntl.ioctl(self.fd, VIDIOC_S_FMT, fmt)
+        got = struct.unpack_from("<3I", fmt, 8)
+        if got != (w, h, PIX_FMT_MJPEG):
+            raise SystemExit(f"omamobile-waydroid-camera: {path}: format refused ({got})")
+        parm = bytearray(204)
+        # v4l2_outputparm: capability outputmode timeperframe{num,den}
+        struct.pack_into("<I4I", parm, 0, BUF_TYPE_VIDEO_OUTPUT, 0, 0, 1, fps)
+        fcntl.ioctl(self.fd, VIDIOC_S_PARM, parm)
+        fcntl.ioctl(self.fd, VIDIOC_S_CTRL, bytearray(struct.pack("<Ii", CID_KEEP_FORMAT, 1)))
+        self.lock = threading.Lock()
+
+    def write(self, data):
+        with self.lock:
+            try:
+                os.write(self.fd, data)
+            except BlockingIOError:
+                pass
+
+    def subscribe(self):
+        sub = bytearray(32)
+        struct.pack_into("<III", sub, 0, EVENT_CLIENT_USAGE, 0, EVENT_SUB_FL_SEND_INITIAL)
+        fcntl.ioctl(self.fd, VIDIOC_SUBSCRIBE_EVENT, sub)
+
+    def events(self):
+        """Readers streaming now (the newest CLIENT_USAGE count), or None."""
+        count = None
+        while True:
+            ev = bytearray(136)
+            try:
+                fcntl.ioctl(self.fd, VIDIOC_DQEVENT, ev)
+            except OSError:
+                return count
+            if struct.unpack_from("<I", ev, 0)[0] == EVENT_CLIENT_USAGE:
+                count = struct.unpack_from("<I", ev, 8)[0]
+
+    def close(self):
+        os.close(self.fd)
+
+
+# --- GStreamer ------------------------------------------------------------------
+
+Gst = GLib = None
+
+
+def gst_init():
+    global Gst, GLib
+    import gi
+    gi.require_version("Gst", "1.0")
+    from gi.repository import GLib as _GLib, Gst as _Gst
+    _Gst.init(None)
+    Gst, GLib = _Gst, _GLib
+    missing = [e for e in ("libcamerasrc", "videoconvertscale", "videoflip", "jpegenc", "appsink", "videotestsrc")
+               if Gst.ElementFactory.find(e) is None]
+    if missing:
+        raise SystemExit("omamobile-waydroid-camera: GStreamer elements missing: " + ", ".join(missing))
+
+
+def placeholder(w, h, quality):
+    """One dark grey JPEG of the device's size, shown until the camera runs."""
+    p = Gst.parse_launch(
+        f"videotestsrc pattern=solid-color foreground-color=0xff202020 num-buffers=1 ! "
+        f"video/x-raw,format=I420,width={w},height={h} ! jpegenc quality={quality} ! "
+        f"appsink name=sink sync=false")
+    p.set_state(Gst.State.PLAYING)
+    sample = p.get_by_name("sink").emit("pull-sample")
+    buf = sample.get_buffer()
+    data = buf.extract_dup(0, buf.get_size())
+    p.set_state(Gst.State.NULL)
+    return data
+
+
+def pipeline_text(cam, gl):
+    sw, sh = cam["source"]
+    w, h = cam["size"]
+    # Scale first (to the rotated size when the flip turns the picture), then
+    # flip the smaller frame: both on the CPU, in four threads.
+    quarter = TRANSFORMS[cam.get("effective_flip", cam["flip"])][0] % 2 == 1
+    scale_w, scale_h = (h, w) if quarter else (w, h)
+    method = cam.get("effective_flip", cam["flip"])
+    flip = "" if method == "none" else f"videoflip method={method} ! "
+    return (
+        f'libcamerasrc camera-name="{cam["libcamera"]}" ! '
+        f"video/x-raw,width={sw},height={sh} ! "
+        f"queue max-size-buffers=2 leaky=downstream ! "
+        f"videoconvertscale n-threads=4 add-borders=false ! "
+        f"video/x-raw,format=I420,width={scale_w},height={scale_h},pixel-aspect-ratio=1/1 ! "
+        f"{flip}jpegenc quality={gl['quality']} ! "
+        f"appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false")
+
+
+class Camera:
+    def __init__(self, cam, gl, writer, still):
+        self.cam, self.gl, self.writer, self.still = cam, gl, writer, still
+        self.pipe = None
+        self.frames = 0
+        self.wanted = False
+        self.filling = False
+        self.paused = False   # the container is frozen
+
+    def start(self):
+        if self.pipe:
+            return
+        self.frames = 0
+        log(f"{self.cam['name']}: Android streams: starting {self.cam['libcamera']}")
+        try:
+            self.pipe = Gst.parse_launch(pipeline_text(self.cam, self.gl))
+        except GLib.Error as e:
+            log(f"{self.cam['name']}: pipeline: {e.message}")
+            self.pipe = None
+            self.keep_filling()      # Android keeps waiting for frames
+            return
+        self.pipe.get_by_name("sink").connect("new-sample", self.on_sample)
+        bus = self.pipe.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::error", self.on_error)
+        if self.pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            log(f"{self.cam['name']}: the camera did not start (in use by another program?)")
+            self.stop()
+        self.keep_filling()
+
+    def on_sample(self, sink):
+        sample = sink.emit("pull-sample")
+        buf = sample.get_buffer()
+        self.writer.write(buf.extract_dup(0, buf.get_size()))
+        self.frames += 1
+        return Gst.FlowReturn.OK
+
+    def keep_filling(self):
+        if not self.filling:
+            self.filling = True
+            GLib.timeout_add(100, self.fill)
+
+    def fill(self):
+        """Placeholder frames (10 a second) while Android streams and no
+        camera frame has come yet, or the camera failed, so the provider's
+        requests don't time out."""
+        if self.wanted and not self.paused and (self.pipe is None or self.frames == 0):
+            self.writer.write(self.still)
+            return True
+        self.filling = False
+        return False
+
+    def on_error(self, _bus, msg):
+        err, dbg = msg.parse_error()
+        log(f"{self.cam['name']}: {err.message} ({dbg})")
+        self.stop()
+        if self.wanted:
+            self.keep_filling()
+
+    def stop(self):
+        if self.pipe:
+            self.pipe.get_bus().remove_signal_watch()
+            self.pipe.set_state(Gst.State.NULL)
+            self.pipe = None
+            log(f"{self.cam['name']}: stopped after {self.frames} frames")
+
+
+def container_frozen():
+    """True while LXC has frozen the Android container (Waydroid freezes it
+    when no Android window is shown): its apps can't read frames then, so the
+    camera (and the pop-up) should not run."""
+    for p in glob.glob("/sys/fs/cgroup/lxc.payload.waydroid/cgroup.events") + \
+             glob.glob("/sys/fs/cgroup/*/lxc.payload.waydroid/cgroup.events"):
+        try:
+            for line in open(p):
+                if line.startswith("frozen "):
+                    return line.split()[1] == "1"
+        except OSError:
+            pass
+    return False
+
+
+def hal_current():
+    """The back and front providers are installed and made from the vendor
+    image Waydroid will boot (omamobile-waydroid-camera-hal check, which
+    removes a patch made from an older image)."""
+    if not os.path.exists(os.path.join(OVERLAY, HAL_STAMP)):
+        return False
+    tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), "omamobile-waydroid-camera-hal")
+    for img in ("/var/lib/waydroid/images/vendor.img", "/usr/share/waydroid-extra/images/vendor.img",
+                "/etc/waydroid-extra/images/vendor.img"):
+        if os.path.exists(img):
+            return subprocess.run([sys.executable, "-I", "-B", tool, "check", img, OVERLAY]).returncode == 0
+    log("no vendor.img to check the provider patch against: leaving it out")
+    subprocess.run([sys.executable, "-I", "-B", tool, "remove", OVERLAY])
+    return False
+
+
+def sd_notify(msg):
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+        s.connect(addr)
+        s.send(msg.encode())
+
+
+def run():
+    gl, cams = load_conf()
+    gst_init()
+    load_module()
+    made, writers, cameras = [], [], []
+
+    def cleanup(*_):
+        for c in cameras:
+            c.wanted = False
+            c.stop()
+        for w in writers:
+            w.close()
+        for nr in made:
+            ctl_remove(nr)
+        write_atomic(LXC_FILE, "# omamobile-waydroid-camera is not running: no camera devices\n")
+
+    try:
+        for c in cams:
+            w, h = c["size"]
+            if os.path.exists(f"{SYS_V4L}/video{c['nr']}"):
+                if not is_ours(c["nr"]):
+                    raise SystemExit(f"omamobile-waydroid-camera: /dev/video{c['nr']} is taken by another device")
+                ctl_remove(c["nr"])          # a leftover of ours from a killed run
+            ctl_add(c["nr"], c["label"], w, h)
+            made.append(c["nr"])
+            path = wait_node(c["nr"])
+            secure_node(path)
+            still = placeholder(w, h, gl["quality"])
+            wr = Writer(path, w, h, gl["fps"])
+            wr.write(still)                  # takes the output stream: Android sees a camera
+            wr.subscribe()
+            writers.append(wr)
+            cameras.append(Camera(c, gl, wr, still))
+            log(f"{c['name']}: /dev/video{c['nr']} ({w}x{h} MJPEG) for {c['libcamera']}")
+        write_atomic(LXC_FILE, lxc_text(cams))
+        split = hal_current()
+        effective_flips(gl, cams, split)
+        log("Android: back and front providers" if split else
+            "Android: one provider, every camera external (omamobile-waydroid camera on adds back and front)")
+        confs = android_confs(gl, cams, split)
+        confs[MEDIA_PROFILES] = media_profiles(gl, cams)
+        for rel, text in confs.items():
+            try:
+                write_atomic(os.path.join(OVERLAY, rel), text)
+            except OSError as e:
+                log(f"{rel}: {e} (Waydroid not initialized?): Android keeps its own camera config")
+    except BaseException:
+        cleanup()
+        raise
+
+    loop = GLib.MainLoop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, lambda: (loop.quit(), False)[1])
+
+    state = {"frozen": False}
+
+    def apply(cam):
+        cam.paused = state["frozen"]
+        run_it = cam.wanted and not state["frozen"]
+        if run_it and not cam.pipe:
+            cam.start()
+        elif not run_it and cam.pipe:
+            cam.stop()
+
+    def on_event(fd, _cond, cam):
+        n = cam.writer.events()
+        if n is not None:
+            cam.wanted = n > 0
+            if cam.wanted:
+                cam.writer.write(cam.still)
+            apply(cam)
+        return True
+
+    for cam in cameras:
+        GLib.io_add_watch(cam.writer.fd, GLib.PRIORITY_DEFAULT, GLib.IO_PRI, on_event, cam)
+
+    def watch_freeze():
+        f = container_frozen()
+        if f != state["frozen"]:
+            state["frozen"] = f
+            log("container frozen: cameras off" if f else "container thawed")
+            for cam in cameras:
+                apply(cam)
+        return True
+
+    GLib.timeout_add_seconds(1, watch_freeze)
+    sd_notify("READY=1")
+    try:
+        loop.run()
+    finally:
+        sd_notify("STOPPING=1")
+        cleanup()
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "run" and len(sys.argv) == 2:
+        run()
+    elif cmd == "check-conf" and len(sys.argv) in (2, 3):
+        gl, cams = load_conf(sys.argv[2] if len(sys.argv) == 3 else None)
+        print(f"ok    {gl['path']}: {len(cams)} cameras, {gl['size'][0]}x{gl['size'][1]} MJPEG at {gl['fps']} fps")
+        for c in cams:
+            print(f"      /dev/video{c['nr']}  {c['name']:<10} {c['facing']:<5} {c['libcamera']} "
+                  f"{c['source'][0]}x{c['source'][1]} -> {c['size'][0]}x{c['size'][1]} flip {c['flip']}")
+    elif cmd == "android-conf" and len(sys.argv) in (2, 3, 4):
+        gl, cams = load_conf(sys.argv[2] if len(sys.argv) >= 3 else None)
+        split = len(sys.argv) == 4 and sys.argv[3] == "split"
+        for rel, text in android_confs(gl, cams, split).items():
+            sys.stdout.write(f"<!-- {rel} -->\n" + text)
+    elif cmd == "media-profiles" and len(sys.argv) in (2, 3):
+        gl, cams = load_conf(sys.argv[2] if len(sys.argv) == 3 else None)
+        sys.stdout.write(media_profiles(gl, cams))
+    elif cmd == "pipeline" and len(sys.argv) in (3, 4, 5):
+        gl, cams = load_conf(sys.argv[3] if len(sys.argv) >= 4 else None)
+        effective_flips(gl, cams, len(sys.argv) == 5 and sys.argv[4] == "split")
+        for c in cams:
+            if c["name"] == sys.argv[2]:
+                print(pipeline_text(c, gl))
+                return
+        raise SystemExit(f"no camera {sys.argv[2]}")
+    elif cmd == "lxc-verify" and len(sys.argv) == 3:
+        sys.exit(0 if lxc_verify(sys.argv[2], os.environ.get("SYSFS_PREFIX", "")) else 1)
+    else:
+        raise SystemExit(__doc__.split("\n\n")[2])
+
+
+if __name__ == "__main__":
+    main()
