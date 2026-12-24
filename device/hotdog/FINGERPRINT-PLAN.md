@@ -84,7 +84,7 @@ turned off as unused. A Linux node that claims that QUP would still take it
 | libfprint `omamobile_udfps` | reused unchanged | `packages/libfprint` |
 | Shell target (`omamobile.fingerprint`) | reused; reads the bridge's `state.json` | `packages/omamobile-shell` |
 | goodix-fp kernel driver | **changed**: `oneplus,hotdog-udfps` compatible, root-only `notify` attribute for the HAL's display/touch events (event numbers are module parameters, unconfirmed) | `drivers/misc/goodix-fp.c` |
-| Panel HBM | **new**: `hbm` attribute on the DSI device (`/sys/bus/mipi-dsi/devices/*/hbm`), stock sequences, off by itself after `hbm_timeout_ms` (3 s), refused while the panel is off, backlight restored after | `drivers/gpu/drm/panel/panel-samsung-oneplus-dsc.c` |
+| Panel HBM | **new**: `hbm` attribute on the DSI device (`/sys/bus/mipi-dsi/devices/*/hbm`), stock sequences, off by itself after `hbm_timeout_ms` (3 s), refused while the panel is off, backlight restored after | `drivers/gpu/drm/panel/panel-samsung-s6e3hc2.c` |
 | `/dev/qseecom` | **new**: `qcom_qseecom_compat`, a subset of downstream's ioctl ABI on mainline SCM calls, buffers from `qseecom_mem` as dma-bufs; allow-lists for TAs and listeners, empty by default; RPMB listener refused unless `allow_rpmb` | `drivers/firmware/qcom/qcom_qseecom_compat.c`, `qcom_scm.c` (raw call export) |
 | DT | **new**, all `disabled` | `sm8150-oneplus-hotdog.dts`; enabled by [`overlays/fp-sensor.dtso`](overlays/fp-sensor.dtso) and [`overlays/qseecom-compat.dtso`](overlays/qseecom-compat.dtso) |
 | ion | **new**: LD_PRELOAD shim, `/dev/ion` allocations become compat dma-bufs | `fingerprint/omamobile-fp-ion-shim.c` |
