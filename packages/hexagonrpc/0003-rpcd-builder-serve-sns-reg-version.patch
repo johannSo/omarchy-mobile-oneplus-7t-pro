@@ -21,8 +21,8 @@ sns_reg_version, the OnePlus 7T Pro and 8T have both).
 Same idea as linux-msm/hexagonrpc#31 (commit 894ef56f), which keeps the
 parent's entry count at 1 so hfs_mkdir() never adds the two new entries.
 
-Rebased onto the two patches before it (0002 serves /sys/project_info, from
-the project directory).
+By oianmol, for the OnePlus 8T (#1138), rebased onto the two patches before
+it (0002 serves /sys/project_info, from the project directory).
 
 diff --git a/hexagonrpcd/rpcd_builder.c b/hexagonrpcd/rpcd_builder.c
 index f81877c..5affe71 100644

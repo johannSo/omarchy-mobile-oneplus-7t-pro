@@ -284,6 +284,10 @@ grep -c "^depends=(.* rmtfs 'tqftpserv>=1.3'[ )]" PKGBUILD >/dev/null &&
      ! -e vendor/systemd/system/multi-user.target.wants/tqftpserv.service ]] ||
   { echo "not ok - the modem's file services must be the shared packages, run by this package's units only"; exit 1; }
 echo "ok - rmtfs and tqftpserv from the shared packages"
+# The sensors PD needs /sys/project_info, which hexagonrpc serves since then
+grep -c "^depends=(.* 'hexagonrpc>=0.5.0.r20.gda7a374'[ )]" PKGBUILD >/dev/null ||
+  { echo "not ok - depends on the hexagonrpc that serves /sys/project_info"; exit 1; }
+echo "ok - a hexagonrpc that serves /sys/project_info"
 # tqftpserv runs as root and takes requests from any local QRTR socket: 1.3
 # keeps a path inside its read-write directory, and the sandbox leaves only
 # that directory writable
