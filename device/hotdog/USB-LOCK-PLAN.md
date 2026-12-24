@@ -40,7 +40,9 @@ as before.
 
 - `omamobile-omarchy` 0.1.67, patch 0051: the lock sets `LockedHint` when a
   lock is requested and clears it at unlock (from `currentlyLocked()`, the
-  lock's own state), and sends it once when the shell starts.
+  lock's own state). After a shell start it is sent once the stranded-lock
+  check has answered: after a crash on a locked phone the new shell has no
+  lock yet, and logind's last value is the right one until then.
 - `omamobile-usbd` (root, `omamobile-usb.service`): reads `LockedHint` of
   seat0's active session and the supply's `usb_type`, and owns the gadget:
   unbound while locked or until a choice; NCM + ACM for SSH & network;

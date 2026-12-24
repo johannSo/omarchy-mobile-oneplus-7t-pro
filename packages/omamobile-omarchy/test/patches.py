@@ -706,9 +706,11 @@ def lock_battery(t, root):
 
 def lock_hint(root):
     """Patch 0051: logind's LockedHint follows the lock. Static checks: the
-    hint is sent from currentlyLocked() at lock, unlock, start and any change
-    of the locked property, as SetLockedHint on the session "auto", and a
-    failed call isn't retried in a loop."""
+    hint is sent from currentlyLocked() at lock, unlock and any change of the
+    locked property, as SetLockedHint on the session "auto", and a failed
+    call isn't retried in a loop. After a shell start it waits for the
+    stranded-lock check: a shell that crashed on a locked phone comes back
+    without its lock and must not say "unlocked"."""
     service = read(root, "usr/share/omarchy/shell/plugins/lock/Service.qml")
     sync = service.split("  function syncLockedHint() {", 1)
     body = sync[1].split("\n  }", 1)[0] if len(sync) == 2 else ""
@@ -719,9 +721,16 @@ def lock_hint(root):
     finish = service.split("  function finishUnlock() {", 1)[1].split("\n  }", 1)[0]
     ok("onLockedChanged: syncLockedHint()" in service and "syncLockedHint()" in begin
        and begin.find("lockRequested = true") < begin.find("syncLockedHint()")
-       and finish.find("sessionLock.locked = false") < finish.find("syncLockedHint()")
-       and "syncLockedHint()" in service.split("  Component.onCompleted: {", 1)[1].split("\n  }", 1)[0],
-       "real omarchy: the hint is set at lock, cleared at unlock and sent at start (0051)")
+       and finish.find("sessionLock.locked = false") < finish.find("syncLockedHint()"),
+       "real omarchy: the hint is set at lock and cleared at unlock (0051)")
+    start = service.split("  Component.onCompleted: {", 1)[1].split("\n  }", 1)[0]
+    check = service.split("    id: strandedLockCheckProc", 1)[1].split("\n  }", 1)[0]
+    unanswered = check.find("if (exitCode === 2) return")
+    recover = check.find("root.recoverStrandedLock()")
+    hint = check.find("if (!root.strandedLock) root.syncLockedHint()")
+    ok("syncLockedHint" not in start and "checkStrandedLock()" in start
+       and check.count("syncLockedHint") == 1 and 0 <= unanswered < recover < hint,
+       "real omarchy: after a shell start the hint waits for the stranded-lock check's answer (0051)")
     proc = service.split("    id: lockedHintProc", 1)
     exited = proc[1].split("\n  }", 1)[0] if len(proc) == 2 else ""
     ok("if (root.currentlyLocked() !== lockedHintProc.value) root.syncLockedHint()" in exited
