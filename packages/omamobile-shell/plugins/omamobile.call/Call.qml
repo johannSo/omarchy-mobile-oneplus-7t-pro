@@ -70,17 +70,26 @@ Item {
 
   function run(argv) { Quickshell.execDetached(argv) }
 
+  // A feedbackd event through fbcli: the feedback profile decides (the alert
+  // slider's or the user's Silent: none), the shell's theme
+  // (feedbackd/omamobile.json) and the phone's device theme how it feels.
+  function haptic(name) {
+    Quickshell.execDetached(["fbcli", "-E", name || "button-pressed"])
+  }
+
+  // Each call button ticks, as the phone's other keys do.
   function answer() {
     var c = ringingCall
     if (!c) return
+    haptic()
     run(CallModel.answerArgv(c.id))
     // Unlocked: the Phone app has the full in-call screen.
     if (!locked) run(CallModel.openPhoneArgv(null))
   }
-  function decline() { if (ringingCall) run(CallModel.declineArgv(ringingCall.id)) }
-  function hangup() { run(CallModel.hangupArgv(currentCall ? currentCall.id : "")) }
-  function toggleMute() { run(CallModel.muteArgv(!callState.muted)) }
-  function toggleSpeaker() { run(CallModel.routeArgv(callState.route === "speaker" ? "earpiece" : "speaker")) }
+  function decline() { if (ringingCall) { haptic(); run(CallModel.declineArgv(ringingCall.id)) } }
+  function hangup() { haptic(); run(CallModel.hangupArgv(currentCall ? currentCall.id : "")) }
+  function toggleMute() { haptic(); run(CallModel.muteArgv(!callState.muted)) }
+  function toggleSpeaker() { haptic(); run(CallModel.routeArgv(callState.route === "speaker" ? "earpiece" : "speaker")) }
   function reply(text) {
     var c = ringingCall
     if (!c || !c.number) return

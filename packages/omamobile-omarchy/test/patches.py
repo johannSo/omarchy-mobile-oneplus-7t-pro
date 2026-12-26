@@ -347,6 +347,8 @@ def real_package(t):
         about_layout(t, root45, tools=os.path.join(root45, "usr/bin"))
         # logind's LockedHint follows the lock (0038, 4.5 family only)
         lock_hint(root45)
+        # The number pad ticks, a wrong PIN buzzes (0039)
+        lock_haptics(root45)
         # The glance under qmltestrunner, on the family phones run
         lock_glance_run(root45, ex, "real4.5")
         return
@@ -716,6 +718,24 @@ def lock_hint(root):
     ok("if (root.currentlyLocked() !== lockedHintProc.value) root.syncLockedHint()" in exited
        and "root.lockedHintKnown = exitCode === 0" in exited,
        "real omarchy: only a change made meanwhile is sent again, a failure isn't retried in a loop (0038)")
+
+
+def lock_haptics(root):
+    """Patch 0039: haptics on the lock. Static checks: each key of the number
+    pad ticks as it is pressed (feedbackd's button-pressed, through fbcli),
+    and a failed PIN or password buzzes (omamobile-failure)."""
+    lock = "usr/share/omarchy/shell/plugins/lock/"
+    keypad = read(root, lock + "Keypad.qml") or ""
+    service = read(root, lock + "Service.qml") or ""
+    tap = keypad.split("          id: tap", 1)
+    body = tap[1].split("\n        }", 1)[0] if len(tap) == 2 else ""
+    ok("import Quickshell\n" in keypad
+       and 'onPressed: Quickshell.execDetached(["fbcli", "-E", "button-pressed"])' in body,
+       "real omarchy: every key of the lock's number pad ticks as it is pressed (0039)")
+    failure = service.split("  function handlePasswordFailure() {", 1)
+    body = failure[1].split("\n  }", 1)[0] if len(failure) == 2 else ""
+    ok('Quickshell.execDetached(["fbcli", "-E", "omamobile-failure"])' in body,
+       "real omarchy: a wrong PIN or password buzzes (0039)")
 
 
 def lock_media(root):

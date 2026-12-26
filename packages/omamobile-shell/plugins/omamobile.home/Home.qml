@@ -981,8 +981,17 @@ Item {
     if (!longPressAllowed()) return "busy"
     if (landscape) { flash("Turn the phone upright to edit"); return "landscape" }
     sawTouch()
+    // A firm tick as the hold takes edit mode, as on Android.
+    if (!editing) haptic("omamobile-hold")
     setEditing(true)
     return "editing"
+  }
+
+  // A feedbackd event through fbcli: the feedback profile decides (the alert
+  // slider's or the user's Silent: none), the shell's theme
+  // (feedbackd/omamobile.json) and the phone's device theme how it feels.
+  function haptic(name) {
+    Quickshell.execDetached(["fbcli", "-E", name || "button-pressed"])
   }
 
   // Through omamobile-launch, as the drawer does: the app starts the way
@@ -1052,7 +1061,8 @@ Item {
   function moveItem(id, page, x, y) {
     if (page >= layout.pages.length) commit(HomeModel.addPage(layout))
     var next = HomeModel.moveItem(layout, id, page, x, y)
-    if (next.moved === false) { flash("No room on that page"); return }
+    if (next.moved === false) { flash("No room on that page"); haptic("omamobile-failure"); return }
+    haptic()   // put down
     commit(next)
     var found = HomeModel.findItem(next, id)
     if (found && found.page !== currentPage) goToPage(found.page, true)
@@ -1069,6 +1079,7 @@ Item {
     var kind = HomeModel.dropKind(layout, dragId, targetId)
     if (!kind) return ""
     var next = HomeModel.dropOnto(layout, dragId, targetId)
+    haptic()   // into the folder
     commit(next)
     if (kind === "folder") openFolder(next.folder)
     else flash("Added to the folder")
@@ -1091,7 +1102,8 @@ Item {
   // with it (one app left: the app again).
   function takeOutOfFolder(id, appId) {
     var next = HomeModel.takeOutOfFolder(layout, String(id), appId)
-    if (!next.placed) { flash("No room for that"); return "full" }
+    if (!next.placed) { flash("No room for that"); haptic("omamobile-failure"); return "full" }
+    haptic("omamobile-hold")
     commit(next)
     var still = HomeModel.findItem(next, String(id))
     if (!still || still.item.kind !== "folder") { sheet = ""; folderId = "" }
@@ -1656,6 +1668,7 @@ Item {
         var p = mapToItem(cell.owner, mouse.x, mouse.y)
         var dx = p.x - start.x, dy = p.y - start.y
         if (!cell.dragging && Math.abs(dx) + Math.abs(dy) < 10) return
+        if (!cell.dragging) root.haptic()   // picked up
         cell.dragging = true
         cell.dragX = dx
         cell.dragY = dy

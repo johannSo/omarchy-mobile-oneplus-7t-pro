@@ -131,6 +131,7 @@ Item {
     if (next === appTab) return appTab
     appTab = next
     letterFilter = ""
+    haptic()
     return appTab
   }
 
@@ -369,8 +370,17 @@ Item {
     menuInfo = null
     menuPage = "main"
     menuEntry = entry
-    // A tick as the hold takes, as on Android (feedbackd's profile decides).
-    Quickshell.execDetached(["sh", "-c", "command -v fbcli >/dev/null 2>&1 && exec fbcli -E button-pressed"])
+    // A firm tick as the hold takes, as on Android.
+    haptic("omamobile-hold")
+  }
+
+  // A feedbackd event through fbcli: the feedback profile decides (the alert
+  // slider's or the user's Silent: none), the shell's theme
+  // (feedbackd/omamobile.json) and the phone's device theme how it feels.
+  // A tick ("button-pressed", the keyboard's) for a swipe that takes, a
+  // letter on the rail, a tab; "omamobile-hold" for a hold.
+  function haptic(name) {
+    Quickshell.execDetached(["fbcli", "-E", name || "button-pressed"])
   }
 
   function closeAppMenu() {
@@ -728,6 +738,7 @@ Item {
       return false
     }
     gestureSpeed = v
+    haptic()   // the swipe up took: the drawer opens
     if (shell && typeof shell.summon === "function") shell.summon(pluginId, JSON.stringify({ gesture: true }))
     else open(JSON.stringify({ gesture: true }))
     return true
@@ -775,8 +786,10 @@ Item {
             if (active) swipeY = 0
             // Through the CLI, like Omarchy's background does: a plugin may
             // only summon panels it owns, and the switcher is its own plugin.
-            else if (swipeY < -24)
+            else if (swipeY < -24) {
+              root.haptic()
               Quickshell.execDetached(["omarchy-shell", "shell", "summon", "omamobile.switcher", "{}"])
+            }
           }
         }
 
@@ -929,11 +942,11 @@ Item {
   readonly property var voice: voiceLink.item ? voiceLink.item.voice : null
 
   // A hold on the pill (over an app) or the search pill (the home screen):
-  // the voice bar, listening, with a haptic tick as the hold takes, as
-  // Android's assistant gesture does (feedbackd's button-pressed, so the
-  // feedback profile decides).
+  // the voice bar, listening, with a firm tick as the hold takes, as
+  // Android's assistant gesture does (haptic(), so the feedback profile
+  // decides).
   function voiceHold() {
-    Quickshell.execDetached(["sh", "-c", "command -v fbcli >/dev/null 2>&1 && exec fbcli -E button-pressed"])
+    haptic("omamobile-hold")
     return voiceCall("start")
   }
 
@@ -1171,7 +1184,7 @@ Item {
             root.pulling = false
             var speed = LauncherModel.speedOf(root.pullSamples, root.clock())
             if (LauncherModel.drawerEndsOpen(root.progress, speed, true)) root.settleTo(true, speed)
-            else root.dismiss(speed)
+            else { root.haptic(); root.dismiss(speed) }   // the pull down took
           }
           onPointChanged: {
             if (!active || !candidate) return
@@ -1536,6 +1549,9 @@ Item {
           current = letter
           root.letterFilter = letter
           grid.positionViewAtBeginning()
+          // A tick as the rail takes a letter, and for each letter a drag
+          // along it passes, as Android's fast scroller does.
+          root.haptic()
         }
 
         MouseArea {
@@ -1551,7 +1567,7 @@ Item {
           }
           onPositionChanged: function(mouse) { if (pressed) rail.pick(mouse.y) }
           onReleased: {
-            if (!rail.moved && rail.current && rail.current === rail.atPress) root.letterFilter = ""
+            if (!rail.moved && rail.current && rail.current === rail.atPress) { root.letterFilter = ""; root.haptic() }
             rail.current = ""
           }
           onCanceled: rail.current = ""
@@ -2130,7 +2146,7 @@ Item {
         var onOwn = swipeArea.onOwnKey(eventPoint.position.x, eventPoint.position.y)
         var wasOwn = doubleTap.lastOwn
         doubleTap.lastOwn = onOwn
-        if (doubleTap.tapCount === 2 && !onOwn && !wasOwn) root.keyboardCall("toggleKeyboard")
+        if (doubleTap.tapCount === 2 && !onOwn && !wasOwn) { root.haptic(); root.keyboardCall("toggleKeyboard") }
       }
     }
 
@@ -2148,6 +2164,7 @@ Item {
         if (swipeY < -120) {
           recents = true
           hold.stop()
+          root.haptic()
           root.showRecents()
         } else if (swipeY < -24) {
           hold.restart()
@@ -2157,6 +2174,8 @@ Item {
         if (active) { swipeY = 0; recents = false; return }
         hold.stop()
         console.log("omamobile-home-indicator: swipe", Math.round(swipeY), recents ? "recents" : "", "(" + swipeArea.strip + ")")
+        // Each swipe that takes ticks: home, the drawer, closing it.
+        if (!recents && swipeY < -24) root.haptic()
         if (!recents && swipeY < -24 && root.opened) {
           // Over the drawer (searching): the keyboard goes and the drawer
           // closes, back to the home screen.
@@ -2177,6 +2196,7 @@ Item {
       onTriggered: {
         if (!swipe.active || swipe.recents || root.opened) return
         swipe.recents = true
+        root.haptic()
         root.showRecents()
       }
     }

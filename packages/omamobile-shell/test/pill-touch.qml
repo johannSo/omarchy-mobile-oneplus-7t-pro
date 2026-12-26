@@ -96,7 +96,7 @@ Item {
     // The pill, as on Android: a tap does nothing, a double tap toggles the
     // keyboard, a hold opens the voice bar (with a tick), a swipe goes home.
     function ticks() {
-      return Quickshell.executed.filter(function(argv) { return argv.join(" ").indexOf("fbcli -E button-pressed") >= 0 }).length
+      return Quickshell.executed.filter(function(argv) { return argv.join(" ").indexOf("fbcli -E omamobile-hold") >= 0 }).length
     }
 
     function test_holding_the_pill_opens_the_voice_bar_with_a_tick() {
@@ -285,8 +285,11 @@ Item {
       var strip = find(harness, "pillStrip")
       tap(strip, strip.width / 2, strip.height / 2)
       tap(strip, strip.width / 2, strip.height / 2)
-      compare(JSON.stringify(Quickshell.executed[0]),
+      var call = Quickshell.executed.filter(function(argv) { return argv.indexOf("omamobile.keyboard") >= 0 })[0]
+      compare(JSON.stringify(call),
               JSON.stringify(["qs", "ipc", "-p", "/stub/shell", "call", "shell", "call", "omamobile.keyboard", "toggleKeyboard", ""]))
+      compare(Quickshell.executed.filter(function(argv) { return argv.join(" ") === "fbcli -E button-pressed" }).length, 1,
+              "the double tap ticks")
     }
 
     function test_swipe_on_the_pill_still_goes_home() {

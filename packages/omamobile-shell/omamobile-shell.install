@@ -23,7 +23,15 @@ reload_hyprland() {
   return 0
 }
 
+# feedbackd reads its theme when it starts and on SIGHUP, not when the file
+# changes: a new feedbackd/omamobile.json (the shell's haptics) reaches every
+# running session's feedbackd at once.
+reload_feedbackd() {
+  pkill -HUP -x feedbackd >/dev/null 2>&1 || true
+}
+
 post_upgrade() {
   reload_hyprland
+  reload_feedbackd
   echo "New phone shell plugins and settings reach each user at their next login (omamobile-setup-user.service), or now with 'omamobile-setup-user'."
 }

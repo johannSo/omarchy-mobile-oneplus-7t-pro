@@ -65,6 +65,13 @@ Item {
     else close()
   }
 
+  // A feedbackd event through fbcli: the feedback profile decides (the alert
+  // slider's or the user's Silent: none), the shell's theme
+  // (feedbackd/omamobile.json) and the phone's device theme how it feels.
+  function haptic(name) {
+    Quickshell.execDetached(["fbcli", "-E", name || "button-pressed"])
+  }
+
   function switchTo(toplevel) {
     if (toplevel) toplevel.activate()
     dismiss()
@@ -83,6 +90,7 @@ Item {
   // of seconds later gets the same request again through Hyprland, by its
   // address; an app that asks about unsaved work keeps asking.
   function closeAll() {
+    haptic("omamobile-hold")
     confirmClear = false
     var list = ToplevelManager.toplevels.values.slice()
     var pending = []
@@ -412,6 +420,7 @@ Item {
             onActiveChanged: {
               if (active) return
               if (lift < -card.height * 0.25) {
+                root.haptic()   // flicked away: the app closes
                 closeOut.start()
               } else {
                 springBack.start()

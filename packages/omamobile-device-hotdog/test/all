@@ -341,6 +341,15 @@ grep -cx 'ENGINE_UNLOCK=1' gnss/qmi-loc.conf >/dev/null || { echo "not ok - GNSS
 grep -cE '^ExecStart=\S*/rmtfs -r ' vendor/systemd/system/omamobile-rmtfs.service >/dev/null ||
   { echo "not ok - ENGINE_UNLOCK=1 needs rmtfs -r (the lock is an EFS write)"; exit 1; }
 [[ -f $stage/usr/share/omamobile/gnss/qmi-loc.conf ]] || { echo "not ok - qmi-loc.conf not staged"; exit 1; }
+python3 -c '
+import json, sys
+t = json.load(open(sys.argv[1]))
+assert t["name"] == "$device" and t["parent-name"] == "default"
+quiet = {f["event-name"]: f for p in t["profiles"] if p["name"] == "quiet" for f in p["feedbacks"]}
+assert quiet["button-pressed"]["magnitude"] >= 0.5 and quiet["key-pressed"]["magnitude"] >= 0.5
+' "$stage/usr/share/feedbackd/themes/oneplus,hotdog.json" ||
+  { echo "not ok - feedbackd device theme (by the compatible, ticks the AW8697 can play)"; exit 1; }
+echo "ok - feedbackd device theme staged under the board's compatible"
 grep -A1 -x '\[modem-gps\]' "$stage/etc/geoclue/conf.d/92-omamobile-hotdog.conf" | grep -cx 'enable=false' >/dev/null ||
   { echo "not ok - GeoClue's modem GPS source must be off"; exit 1; }
 grep -c 'etc/geoclue/conf.d/92-omamobile-hotdog.conf' PKGBUILD >/dev/null || { echo "not ok - the GeoClue drop-in is a backup file"; exit 1; }

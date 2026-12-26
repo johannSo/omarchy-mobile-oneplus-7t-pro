@@ -51,7 +51,7 @@ Nothing in the package fails the boot for want of one.
 | The Samsung DSC panel driver, display and GPU | fork `03-display` | the panel's own driver and brightness; the GPU, and with it `shell-env.d/50-hotdog-gpu.conf` (the phone runs on the bootloader's framebuffer) |
 | `goodix-fp` for this phone (also used by the Pixel 7 Pro and 9a; its paths stay unchanged) | fork `04-fingerprint` | the fingerprint, as above |
 | The volume keys and the alert slider | fork `05-keys` | `omamobile-hotdog-alert-slider` and `72-omamobile-hotdog-keys.rules` |
-| AW8695/AW8697 haptics | fork `06-haptics` | vibration (feedbackd) |
+| AW8695/AW8697 haptics | fork `06-haptics` | vibration (feedbackd; its device theme `feedbackd/oneplus,hotdog.json` makes the ticks felt) |
 | s6sy761's ear detection | fork `07-touch` | the shell's screen off at the ear (`call-proximity`) |
 | WCN399x board ID, ath10k fixes | fork `08-bluetooth`, `09-wifi` | Bluetooth (`omamobile-hotdog-bt-addr`) and Wi-Fi |
 | OnePlus project info (the RF test cable state the modem reads from SMEM) | fork `12-modem` | nothing is inert, but without it the modem assumes cables in its RF test connectors (MODEM-PLAN) |

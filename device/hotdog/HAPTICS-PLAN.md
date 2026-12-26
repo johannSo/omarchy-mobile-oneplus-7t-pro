@@ -147,7 +147,21 @@ successful 0), dump to `~/android/reference/hotdog/gpt/`, write: `boot_a`
 successful 1, tries 6, `boot_b` unchanged, GPT `361c9ccc…` as after this
 morning's mark. Bring-up files removed.*
 
-## 4. Open
+## 4. Feedback theme
+
+feedbackd's default theme makes a key or button tick (`button-pressed`,
+`key-pressed`: squeekboard's keys, the lock's number pad, the shell's
+ticks) a 7 ms pulse at 0.2. The driver plays at least four periods (23 ms)
+with the magnitude as the chip's gain, so on the AW8697 that tick was too
+faint to feel and typing felt dead. The device package ships feedbackd's
+device theme for the board, `/usr/share/feedbackd/themes/oneplus,hotdog.json`
+(feedbackd picks it by the first matching compatible, `oneplus,hotdog`, while
+its theme setting is `default`, or through omamobile-shell's `omamobile`
+theme, which chains to it): both ticks are a 20 ms rumble at 0.65. The
+shell's own events (a hold, a fingerprint match, a miss, the lockout) are
+omamobile-shell's `feedbackd/omamobile.json`, played at full strength.
+
+## 5. Open
 
 - Waveform effects (FF_PERIODIC shapes, a braked click) instead of a
   looped sine: feedbackd emulates them through ff-memless as rumbles today.

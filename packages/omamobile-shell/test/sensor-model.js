@@ -144,6 +144,36 @@ test("failures prefer the HAL's reason from this enrollment", () => {
   assert.strictEqual(M.fingerLabel("left-thumb"), "left thumb")
 })
 
+test("a touch's result buzzes once: a match, each miss, the lockout", () => {
+  const st = (seq, last, extra) => Object.assign({ seq: seq, last: last, finger: false, contact: false, lit: null }, extra || {})
+  let r = M.resultHaptic(null, st(7, "match"))
+  assert.strictEqual(r.event, "", "an old result at the first read")
+  r = M.resultHaptic(r.memo, st(7, "match"))
+  assert.strictEqual(r.event, "", "the same file again")
+  r = M.resultHaptic(r.memo, st(8, "none"))                    // FINGER NEEDED
+  r = M.resultHaptic(r.memo, st(9, "none", { contact: true }))  // ACQUIRED
+  r = M.resultHaptic(r.memo, st(10, "nomatch", { contact: true }))
+  assert.strictEqual(r.event, "omamobile-failure")
+  r = M.resultHaptic(r.memo, st(11, "nomatch", { contact: true }))
+  assert.strictEqual(r.event, "", "another event while the same finger is down")
+  r = M.resultHaptic(r.memo, st(11, "nomatch"))                 // lifted
+  r = M.resultHaptic(r.memo, st(13, "nomatch", { contact: true }))
+  assert.strictEqual(r.event, "omamobile-failure", "a second miss, read in one go with its touch")
+  r = M.resultHaptic(r.memo, st(14, "none"))
+  r = M.resultHaptic(r.memo, st(15, "lockout"))
+  assert.strictEqual(r.event, "omamobile-lockout")
+  r = M.resultHaptic(r.memo, st(16, "none"))
+  r = M.resultHaptic(r.memo, st(18, "match", { lit: true }))
+  assert.strictEqual(r.event, "omamobile-success")
+  r = M.resultHaptic(r.memo, st(19, "enrolled"))
+  assert.strictEqual(r.event, "", "no new attempt or touch since the match")
+  r = M.resultHaptic(r.memo, st(20, "none"))
+  r = M.resultHaptic(r.memo, st(21, "error"))
+  assert.strictEqual(r.event, "", "a device error doesn't buzz")
+  r = M.resultHaptic(r.memo, null)
+  assert.strictEqual(r.event, "")
+})
+
 let failed = 0
 for (const [name, fn] of tests) {
   try {

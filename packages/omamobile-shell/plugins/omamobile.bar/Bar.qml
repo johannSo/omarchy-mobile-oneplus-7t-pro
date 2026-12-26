@@ -282,6 +282,19 @@ Item {
       shell.summon(quickSettingsId, JSON.stringify({ source: "bar" }))
   }
 
+  // A feedbackd event through fbcli: the feedback profile decides (the alert
+  // slider's or the user's Silent: none), the shell's theme
+  // (feedbackd/omamobile.json) and the phone's device theme how it feels.
+  function haptic(name) {
+    Quickshell.execDetached(["fbcli", "-E", name || "button-pressed"])
+  }
+
+  // A pull down on the bar took: a tick, then quick settings.
+  function pullOpen() {
+    haptic()
+    openQuickSettings()
+  }
+
   function openBluetoothPanel() {
     if (shell && typeof shell.summon === "function")
       shell.summon(quickSettingsId, JSON.stringify({ source: "bar", page: "bluetooth" }))
@@ -378,7 +391,7 @@ Item {
           property bool pulled: false
           onPressed: function(mouse) { pressY = mouse.y; pulled = false }
           onPositionChanged: function(mouse) {
-            if (!pulled && mouse.y - pressY > Style.space(14)) { pulled = true; root.openQuickSettings() }
+            if (!pulled && mouse.y - pressY > Style.space(14)) { pulled = true; root.pullOpen() }
           }
           onClicked: if (!pulled && timeCard.item) timeCard.item.toggle()
           function triggerPress(button) { if (timeCard.item) timeCard.item.toggle() }
@@ -484,7 +497,7 @@ Item {
               property bool pulled: false
               onPressed: function(mouse) { pressY = mouse.y; pulled = false }
               onPositionChanged: function(mouse) {
-                if (!pulled && mouse.y - pressY > Style.space(14)) { pulled = true; root.openQuickSettings() }
+                if (!pulled && mouse.y - pressY > Style.space(14)) { pulled = true; root.pullOpen() }
               }
               onClicked: if (!pulled) root.openBluetoothPanel()
               function triggerPress(button) { root.openBluetoothPanel() }
@@ -536,7 +549,7 @@ Item {
               property bool pulled: false
               onPressed: function(mouse) { pressY = mouse.y; pulled = false }
               onPositionChanged: function(mouse) {
-                if (!pulled && mouse.y - pressY > Style.space(14)) { pulled = true; root.openQuickSettings() }
+                if (!pulled && mouse.y - pressY > Style.space(14)) { pulled = true; root.pullOpen() }
               }
               onClicked: if (!pulled && cellCard.item) cellCard.item.toggle()
               function triggerPress(button) { if (cellCard.item) cellCard.item.toggle() }
@@ -576,7 +589,7 @@ Item {
               property bool pulled: false
               onPressed: function(mouse) { pressY = mouse.y; pulled = false }
               onPositionChanged: function(mouse) {
-                if (!pulled && mouse.y - pressY > Style.space(14)) { pulled = true; root.openQuickSettings() }
+                if (!pulled && mouse.y - pressY > Style.space(14)) { pulled = true; root.pullOpen() }
               }
               onClicked: if (!pulled && networkPanel.item) networkPanel.item.toggle()
               function triggerPress(button) { if (networkPanel.item) networkPanel.item.toggle() }
@@ -628,7 +641,7 @@ Item {
               property bool pulled: false
               onPressed: function(mouse) { pressY = mouse.y; pulled = false }
               onPositionChanged: function(mouse) {
-                if (!pulled && mouse.y - pressY > Style.space(14)) { pulled = true; root.openQuickSettings() }
+                if (!pulled && mouse.y - pressY > Style.space(14)) { pulled = true; root.pullOpen() }
               }
               onClicked: if (!pulled && powerPanel.item) powerPanel.item.toggle()
               function triggerPress(button) { if (powerPanel.item) powerPanel.item.toggle() }

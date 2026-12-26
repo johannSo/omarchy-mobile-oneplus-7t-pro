@@ -44,6 +44,24 @@ for plugin in "$share"/plugins/omamobile.*; do
   ln -sfn "$plugin" "$config/plugins/$(basename "$plugin")"
 done
 
+# Haptics: Omamobile's feedbackd theme (feedbackd/omamobile.json: the
+# shell's own events, a hold, a fingerprint match, a miss, the lockout). It
+# is linked at every login, so an update reaches the user, and into the
+# user's config, the only place feedbackd looks for a theme by name. It
+# chains to "default", which feedbackd resolves to the phone's own device
+# theme (its compatible's .json) before its default one, so a device's
+# tuning of the standard events (button-pressed, the keyboard's tick) stays.
+# The theme is chosen once, and only over feedbackd's default: a theme the
+# user picked stays.
+if gsettings list-keys org.sigxcpu.feedbackd 2>/dev/null | grep -cx theme >/dev/null; then
+  mkdir -p ~/.config/feedbackd/themes
+  ln -sfn "$share/feedbackd/omamobile.json" ~/.config/feedbackd/themes/omamobile.json
+  if omarchy-done ensure omamobile-feedback-theme \
+     && [[ $(gsettings get org.sigxcpu.feedbackd theme) == "'default'" ]]; then
+    gsettings set org.sigxcpu.feedbackd theme omamobile
+  fi
+fi
+
 # Phone shell profile (bar, quick settings, launcher), seeded once
 if omarchy-done ensure omamobile-shell-profile; then
   cp "$share/profile/shell.json" "$config/shell.json"

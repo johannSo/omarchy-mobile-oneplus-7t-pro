@@ -1,0 +1,23 @@
+{
+  "name": "$device",
+  "parent-name": "default",
+  "profiles": [
+    {
+      "name": "quiet",
+      "feedbacks": [
+        {
+          "event-name": "button-pressed",
+          "type": "VibraRumble",
+          "duration": 20,
+          "magnitude": 0.65
+        },
+        {
+          "event-name": "key-pressed",
+          "type": "VibraRumble",
+          "duration": 20,
+          "magnitude": 0.65
+        }
+      ]
+    }
+  ]
+}

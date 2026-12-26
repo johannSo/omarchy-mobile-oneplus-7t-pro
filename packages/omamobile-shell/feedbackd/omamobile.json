@@ -1,0 +1,35 @@
+{
+  "name": "omamobile",
+  "parent-name": "default",
+  "profiles": [
+    {
+      "name": "quiet",
+      "feedbacks": [
+        {
+          "event-name": "omamobile-hold",
+          "type": "VibraRumble",
+          "duration": 30,
+          "magnitude": 0.8
+        },
+        {
+          "event-name": "omamobile-success",
+          "type": "VibraRumble",
+          "duration": 40,
+          "magnitude": 1.0
+        },
+        {
+          "event-name": "omamobile-failure",
+          "type": "VibraPattern",
+          "magnitudes": [1.0, 0.0, 1.0],
+          "durations": [50, 80, 50]
+        },
+        {
+          "event-name": "omamobile-lockout",
+          "type": "VibraPattern",
+          "magnitudes": [1.0, 0.0, 1.0, 0.0, 1.0],
+          "durations": [50, 80, 50, 80, 220]
+        }
+      ]
+    }
+  ]
+}

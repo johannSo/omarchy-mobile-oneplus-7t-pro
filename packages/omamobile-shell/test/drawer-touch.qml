@@ -47,6 +47,7 @@ Item {
       tryCompare(harness, "progress", 0, 3000)
       harness.calls = []
       harness.launched = []
+      harness.haptics = []
       grid.contentY = 0
     }
 
@@ -54,6 +55,7 @@ Item {
       harness.open("{}")
       tryCompare(harness, "progress", 1, 3000)
       harness.calls = []
+      harness.haptics = []
       waitForRendering(sheet)
     }
 
@@ -153,6 +155,7 @@ Item {
       view.now += 150
       t.release(0, view, c.x, c.y + 200).commit()
       compare(harness.calls, ["hide"])
+      compare(harness.haptics, ["button-pressed"], "a tick as the pull down takes")
       tryCompare(harness, "progress", 0, 3000)
     }
 
@@ -167,6 +170,7 @@ Item {
       view.now += 150
       t.release(0, view, c.x, c.y + 50).commit()
       compare(harness.calls, [])
+      compare(harness.haptics, [], "no tick when it springs back")
       tryCompare(harness, "progress", 1, 3000)
     }
 
@@ -355,6 +359,7 @@ Item {
       // Down the rail: further letters.
       for (var i = 1; i <= 4; i++) { wait(20); t.move(0, view, m.x, m.y + rail.step * i).commit() }
       tryCompare(harness, "letterFilter", "Q")
+      compare(harness.haptics.length, 5, "a tick for M and each letter passed: " + harness.haptics)
       t.release(0, view, m.x, m.y + rail.step * 4).commit()
       compare(rail.current, "", "let go")
       compare(harness.letterFilter, "Q", "the letter stays chosen")
@@ -366,6 +371,7 @@ Item {
       t.press(0, view, q.x, q.y).commit()
       t.release(0, view, q.x, q.y).commit()
       compare(harness.letterFilter, "", "a tap on the chosen letter shows all")
+      compare(harness.haptics.length, 7, "a tick as it takes Q, one as it clears")
       waitForRendering(sheet)
       compare(grid.shownApps, 78)
     }
@@ -455,6 +461,7 @@ Item {
       fuzzyCompare(sheet.y, sheet.height - 300, 1, "the sheet's top is where the finger has brought it")
       verify(harness.gestureEnd(-800), "a flick up opens it")
       compare(harness.calls, ["summon {\"gesture\":true}"], "through the host")
+      compare(harness.haptics, ["button-pressed"], "a tick as the swipe up takes")
       verify(harness.opened)
       tryCompare(harness, "progress", 1, 3000)
       verify(!input.activeFocus, "no keyboard after a swipe")
@@ -468,6 +475,7 @@ Item {
       harness.gestureMove(100)
       verify(!harness.gestureEnd(0), "a short slow swipe doesn't open it")
       compare(harness.calls, [])
+      compare(harness.haptics, [], "and doesn't tick")
       verify(!harness.opened)
       tryCompare(harness, "progress", 0, 3000)
     }

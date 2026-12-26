@@ -24,7 +24,11 @@ esac'
 fake gsettings 'echo "gsettings $*" >>"$HOME/calls"
 if [[ $1 == list-keys && $2 == org.gnome.nautilus.preferences ]]; then
   printf "default-folder-viewer\n"; [[ -n ${GSETTINGS_NO_CLICK_POLICY:-} ]] || printf "click-policy\n"
-fi'
+fi
+# feedbackd: its keys unless GSETTINGS_NO_FEEDBACKD; the theme is
+# $HOME/feedbackd-theme, else feedbackd'"'"'s default
+if [[ $1 == list-keys && $2 == org.sigxcpu.feedbackd && -z ${GSETTINGS_NO_FEEDBACKD:-} ]]; then printf "profile\ntheme\n"; fi
+if [[ $1 == get && $2 == org.sigxcpu.feedbackd && $3 == theme ]]; then echo "'"'"'$(cat "$HOME/feedbackd-theme" 2>/dev/null || echo default)'"'"'"; fi'
 # systemctl: logs calls; fails while $HOME/systemctl-fails exists (no user manager)
 # `show -p DropInPaths` prints $HOME/drop-ins; `is-active` is true while
 # $HOME/active-<unit> exists
@@ -79,6 +83,7 @@ run() {
     OMAMOBILE_DT="${RUN_DT:-$t/dt-gs201-cheetah}" OMAMOBILE_DRM="${RUN_DRM:-$t/drm-1440x3120}" \
     OMAMOBILE_SQUEEKBOARD_SHARE="$pkg/squeekboard/keyboards" \
     GSETTINGS_NO_CLICK_POLICY="${GSETTINGS_NO_CLICK_POLICY:-}" \
+    GSETTINGS_NO_FEEDBACKD="${GSETTINGS_NO_FEEDBACKD:-}" \
     OMAMOBILE_VOICE_MODELS="${RUN_VOICE_MODELS:-$t/no-voice-models}" OMAMOBILE_VOXTYPE="${RUN_VOXTYPE:-voxtype}" \
     OMARCHY_PATH="${RUN_OMARCHY_PATH:-$t/omarchy}" \
     OMAMOBILE_USER_UNITS="${RUN_USER_UNITS:-$t/no-user-units}" \
@@ -647,6 +652,24 @@ RUN_HOME=$hn GSETTINGS_NO_CLICK_POLICY=1 run
 grep -q '^gsettings set org.gnome.nautilus.preferences' "$hn/calls" && fail "nothing is set on a Nautilus without click-policy"
 [[ ! -e $hn/.local/state/omarchy/done/omamobile-files-single-tap ]] || fail "the step isn't marked done when the key is missing"
 pass "Files: one tap opens a folder, set once, skipped on a Nautilus without the key"
+
+# Haptics: the shell's feedbackd theme is linked at every login and chosen
+# once, over feedbackd's default only (H ran three times)
+[[ $(readlink "$H/.config/feedbackd/themes/omamobile.json") == "$pkg/feedbackd/omamobile.json" ]] \
+  || fail "the feedbackd theme is linked into the user's config"
+[[ $(grep -c '^gsettings set org.sigxcpu.feedbackd theme omamobile$' "$H/calls") == 1 ]] \
+  || fail "the feedbackd theme is chosen once"
+python3 -c 'import json,sys; t=json.load(open(sys.argv[1])); assert t["name"] == "omamobile" and t["parent-name"] == "default"' \
+  "$pkg/feedbackd/omamobile.json" || fail "the theme names itself and chains to the device's theme"
+hf=$t/own-feedback-theme; mkdir -p "$hf/.config/hypr"; cp "$H"/.config/hypr/*.lua "$hf/.config/hypr/"
+echo custom >"$hf/feedbackd-theme"
+RUN_HOME=$hf run
+grep -q '^gsettings set org.sigxcpu.feedbackd' "$hf/calls" && fail "a theme the user chose is kept"
+hg=$t/no-feedbackd; mkdir -p "$hg/.config/hypr"; cp "$H"/.config/hypr/*.lua "$hg/.config/hypr/"
+RUN_HOME=$hg GSETTINGS_NO_FEEDBACKD=1 run
+[[ ! -e $hg/.config/feedbackd && ! -e $hg/.local/state/omarchy/done/omamobile-feedback-theme ]] \
+  || fail "nothing is linked or marked without feedbackd"
+pass "haptics: the feedbackd theme is linked at every login, chosen once over the default, a user's own kept"
 
 # The default keyring: Omarchy's own step runs, and a user's keyring is kept
 hk=$t/keyring; mkdir -p "$hk/.config/hypr"; cp "$H"/.config/hypr/*.lua "$hk/.config/hypr/"

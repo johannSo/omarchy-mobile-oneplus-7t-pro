@@ -125,6 +125,9 @@ Item {
   property real menuAnchorH: 0
   function showAppInfo() { menuPage = "info"; menuInfo = ({ source: "Package", package: "app", version: "1-1" }) }
   function uninstall(entry) { calls = calls.concat(["uninstall " + entry.id]); closeAppMenu(); dismiss() }
+  // The haptics the drawer asked for (feedbackd events), in order.
+  property var haptics: []
+  function haptic(name) { haptics = haptics.concat([name || "button-pressed"]) }
 
 %s
 

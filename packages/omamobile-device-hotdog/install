@@ -49,6 +49,11 @@ install -Dm644 /dev/null "$destination/usr/share/omamobile/call-proximity"
 # list; it runs only after "omamobile-waydroid camera on")
 install -Dm644 waydroid/cameras.conf "$destination/usr/share/omamobile/waydroid/cameras.conf"
 install -Dm644 geoclue/92-omamobile-hotdog.conf "$destination/etc/geoclue/conf.d/92-omamobile-hotdog.conf"
+# feedbackd's device theme (it picks it by the board's compatible): the
+# AW8697 barely moves at the default theme's 7 ms tick at 0.2 (the driver
+# plays at least 23 ms, at the magnitude as its gain), so the keyboard's and
+# the shell's ticks are 20 ms at 0.65 here (HAPTICS-PLAN §4).
+install -Dm644 feedbackd/oneplus,hotdog.json "$destination/usr/share/feedbackd/themes/oneplus,hotdog.json"
 # Fingerprint (device/hotdog/FINGERPRINT-PLAN.md): the runner, its property
 # file and the bionic programs built on the computer with the NDK
 #   make -C device/hotdog/fingerprint NDK=... OUT=$PWD/packages/omamobile-device-hotdog/prebuilt

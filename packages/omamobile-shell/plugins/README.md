@@ -26,6 +26,38 @@ logical at scale 3).
 | `omamobile.mobilenetwork` | `panel` (keepLoaded) | The Mobile network page: carrier, signal, mobile data, data roaming, the APN and (under Advanced) the attach APN, the SIM PIN lock; Setup > Mobile network or the Mobile data tile's chevron. "No modem" without the modem stack (docs/TELEPHONY-APPS-PLAN.md 7.6) |
 | lockpad | none | Not built; see [Lock screen](#lock-screen-pin-pad) for why and what upstream needs |
 
+## Haptics
+
+The plugins vibrate through feedbackd (`fbcli -E <event>`), so the feedback
+profile decides: Silent (the alert slider's, or the user's) plays none,
+Vibrate and Ring play them all. Two kinds of event:
+
+* `button-pressed`, the tick squeekboard's keys play too, tuned per phone
+  by its feedbackd device theme (the OnePlus 7T Pro's in
+  omamobile-device-hotdog). It ticks: the lock's number pad keys (Omarchy
+  patch 0039), the drawer's swipe up and pull down when they take, each
+  letter the A-Z rail takes (a tap, or each one a drag along it passes) and
+  clearing it, a tab, a swipe on the home pill or the dock that takes
+  (home, recent apps, the drawer), a double tap on the pill, a quick
+  settings tile, a pull down on the bar, a home-screen item picked up and
+  put down, a card flicked away in recent apps, each call button, and each
+  fingerprint sample taken during enrollment.
+* The shell's own events, in its feedbackd theme `feedbackd/omamobile.json`
+  (`omamobile-setup-user` links it into `~/.config/feedbackd/themes/`, the
+  only place feedbackd finds a theme by name, and chooses it once over
+  feedbackd's default; it chains to the phone's device theme):
+  `omamobile-hold` (a firm 30 ms tick) as a hold takes: edit mode on the
+  home screen, the drawer's app menu, a tile's long press, the voice bar,
+  Clear all, an app taken out of a folder; `omamobile-success` (one firm
+  40 ms tap) for a fingerprint match or a finished enrollment;
+  `omamobile-failure` (two short buzzes) for a fingerprint miss, a wrong PIN
+  or password, a failed enrollment and an item that has no room;
+  `omamobile-lockout` (two short and a long) when the sensor locks out.
+
+The fingerprint results come from the bridge's state file (`last` and
+`seq`, `SensorModel.resultHaptic`), so the lock screen, sudo, polkit and
+`fprintd-verify` all feel the same.
+
 ## Enabling
 
 `phone/profile/shell.json` already does this:

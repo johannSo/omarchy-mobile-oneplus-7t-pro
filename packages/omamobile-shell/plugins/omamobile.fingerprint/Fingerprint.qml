@@ -559,6 +559,27 @@ Item {
   function fail(text) {
     failure = text
     page = "error"
+    haptic("omamobile-failure")
+  }
+
+  // ---------------------------------------------------------------- haptics
+
+  // A feedbackd event through fbcli: the feedback profile decides (the alert
+  // slider's or the user's Silent: none), the shell's theme
+  // (feedbackd/omamobile.json) and the phone's device theme how it feels.
+  function haptic(name) {
+    Quickshell.execDetached(["fbcli", "-E", name || "button-pressed"])
+  }
+
+  // Every touch's result as the sensor answers it, from the bridge's file,
+  // so the lock screen, sudo, polkit and enrollment all feel the same: a
+  // match (and a finished enrollment) one firm tap, a miss two, the lockout
+  // a longer buzz (SensorModel.resultHaptic).
+  property var resultMemo: null
+  function feelResult() {
+    var felt = SensorModel.resultHaptic(resultMemo, sensor)
+    resultMemo = felt.memo
+    if (felt.event) haptic(felt.event)
   }
 
   function helperEvent(line) {
@@ -580,6 +601,7 @@ Item {
       if (ev.result === "enroll-stage-passed") {
         stagesPassed++
         hint = ""
+        haptic("button-pressed")   // each sample taken, a tick
       } else if (SensorModel.retryHint(ev.result) && !(sensor && sensor.seq > hintSeq)) {
         // the bridge's own hint is finer; this one only when it has none
         hint = SensorModel.retryHint(ev.result)
@@ -611,6 +633,7 @@ Item {
   // The bridge's events during an enrollment: the samples left, and the
   // HAL's hint for the last touch.
   onSensorChanged: {
+    feelResult()
     if (!screenOpen || page !== "enrolling" || !sensor || sensor.seq <= baseSeq) return
     if (sensor.remaining >= 0) {
       if (firstRemaining < 0) firstRemaining = sensor.remaining

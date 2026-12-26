@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import QtQuick
+import Quickshell
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -114,9 +115,9 @@ BorderSurface {
       gesturePolicy: TapHandler.DragThreshold
       cursorShape: Qt.PointingHandCursor
       longPressThreshold: 0.45
-      onTapped: root.clicked()
+      onTapped: { root.haptic(); root.clicked() }
       // Handling longPressed is what stops the release from also tapping.
-      onLongPressed: if (root.details || root.longPress) root.detailsRequested()
+      onLongPressed: if (root.details || root.longPress) { root.haptic("omamobile-hold"); root.detailsRequested() }
     }
   }
 
@@ -162,7 +163,14 @@ BorderSurface {
       anchors.fill: parent
       enabled: root.available || root.detailsUnavailable
       cursorShape: Qt.PointingHandCursor
-      onClicked: root.detailsRequested()
+      onClicked: { root.haptic(); root.detailsRequested() }
     }
+  }
+
+  // A feedbackd event through fbcli: a tick for a tap, a firm one for a
+  // hold; the feedback profile decides (Silent: none), the shell's theme
+  // (feedbackd/omamobile.json) and the phone's device theme how it feels.
+  function haptic(name) {
+    Quickshell.execDetached(["fbcli", "-E", name || "button-pressed"])
   }
 }

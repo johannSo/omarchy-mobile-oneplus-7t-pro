@@ -190,9 +190,34 @@ function fingerLabel(name) {
   return text.length > 0 ? text : "finger"
 }
 
+// The haptic for a touch's result in the bridge's file (parse()): a match
+// or a finished enrollment "omamobile-success", a miss "omamobile-failure",
+// the lockout "omamobile-lockout" (feedbackd events, the shell's theme
+// feedbackd/omamobile.json), "" for nothing new. memo is what the last call
+// returned as memo (null at first): the first file read only sets it, so a
+// result from before the shell started never buzzes. A result buzzes once;
+// the next needs a new attempt ("none": FINGER NEEDED) or a new touch (the
+// finger down again) first, so two misses in a row both buzz, while a file
+// read again, or changed by another event (an ACQUIRED, the light), doesn't.
+var RESULT_HAPTICS = { match: "omamobile-success", enrolled: "omamobile-success",
+                       nomatch: "omamobile-failure", lockout: "omamobile-lockout" }
+function resultHaptic(memo, state) {
+  if (!state) return { memo: memo, event: "" }
+  var down = state.finger === true || state.contact === true || state.lit === true
+  if (!memo) return { memo: { seq: state.seq, armed: state.last === "none", down: down }, event: "" }
+  var armed = memo.armed || state.last === "none" || (down && !memo.down)
+  var event = ""
+  if (armed && state.seq !== memo.seq && RESULT_HAPTICS[state.last]) {
+    event = RESULT_HAPTICS[state.last]
+    armed = false
+  }
+  return { memo: { seq: state.seq, armed: armed, down: down }, event: event }
+}
+
 if (typeof module !== "undefined") {
   module.exports = { parse: parse, active: active, place: place, light: light,
                      enrollProgress: enrollProgress, enrollStage: enrollStage,
                      acquiredHint: acquiredHint, retryHint: retryHint, enrollText: enrollText,
-                     errorText: errorText, failureText: failureText, fingerLabel: fingerLabel }
+                     errorText: errorText, failureText: failureText, fingerLabel: fingerLabel,
+                     resultHaptic: resultHaptic }
 }
