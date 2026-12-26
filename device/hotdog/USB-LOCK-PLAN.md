@@ -6,7 +6,7 @@ unlock, prompt, SSH & network, file transfer, both, unplug); the service
 runs. Open: a suspend while locked, a wall charger (U5's second half) and a
 boot (U6).** New packages `packages/umtp-responder` 1.8.1-2 and
 `packages/omamobile-usb` 0.1.3, and
-`packages/omamobile-omarchy` 0.1.54 (patch 0038). No kernel or
+`packages/omamobile-omarchy` 0.1.67 (patch 0051). No kernel or
 device-package change.
 
 **Goal.** As on Android: a locked phone gives a computer no USB data at all,
@@ -38,14 +38,24 @@ as before.
 
 ## 2. Design
 
-- `omamobile-omarchy` 0.1.54, patch 0038: the lock sets `LockedHint` when a
+- `omamobile-omarchy` 0.1.67, patch 0051: the lock sets `LockedHint` when a
   lock is requested and clears it at unlock (from `currentlyLocked()`, the
-  lock's own state), and sends it once when the shell starts.
+  lock's own state). After a shell start it is sent once the stranded-lock
+  check has answered: after a crash on a locked phone the new shell has no
+  lock yet, and logind's last value is the right one until then.
 - `omamobile-usbd` (root, `omamobile-usb.service`): reads `LockedHint` of
   seat0's active session and the supply's `usb_type`, and owns the gadget:
   unbound while locked or until a choice; NCM + ACM for SSH & network;
   `ffs.mtp` (FunctionFS mounted for the session's user, `umtprd` as that
-  user, sharing only the XDG media folders) for file transfer. Before the
+  user, sharing only the XDG media folders) for file transfer. umtprd
+  follows symlinks in what it lists, so its unit hides every home
+  (`ProtectHome=tmpfs`) and the daemon binds only the shared folders back
+  in, with a drop-in for the user's instance written before each start; it
+  also runs with no network, no capabilities and no new namespaces
+  (`PrivateNetwork=yes`, `CapabilityBoundingSet=`, `RestrictNamespaces=yes`).
+  `omamobile-usb` requires the lock that sets the hint
+  (`omamobile-omarchy>=0.1.67`): with an older one the phone would count as
+  always unlocked. Before the
   first session of a boot it leaves the gadget as the initramfs set it up.
   A choice ends when VBUS goes; a lock keeps it, and the unlock brings it
   back. Its stop puts the USB network back.
@@ -78,10 +88,10 @@ daemon would then see a plug only at its 30 s look.
 
 ```sh
 # the three built packages: umtp-responder and omamobile-usb (aarch64), omamobile-omarchy (any)
-for f in umtp-responder-1.8.1-1-aarch64 omamobile-usb-0.1.0-1-aarch64 omamobile-omarchy-0.1.54-1-any; do
+for f in umtp-responder-1.8.1-2-aarch64 omamobile-usb-0.1.5-1-aarch64 omamobile-omarchy-0.1.67-1-any; do
   tools/phone-ssh "cat > /var/tmp/$f.pkg.tar.zst" < "<build dir>/$f.pkg.tar.zst"
 done
-tools/phone-ssh 'pacman -U --noconfirm /var/tmp/{umtp-responder-1.8.1-1-aarch64,omamobile-usb-0.1.0-1-aarch64,omamobile-omarchy-0.1.54-1-any}.pkg.tar.zst'
+tools/phone-ssh 'pacman -U --noconfirm /var/tmp/{umtp-responder-1.8.1-2-aarch64,omamobile-usb-0.1.5-1-aarch64,omamobile-omarchy-0.1.67-1-any}.pkg.tar.zst'
 tools/phone-ssh 'omamobile-omarchy-patches status | tail -3'
 # announce: the shell restarts
 tools/phone-ssh 'systemd-run --machine=<user>@.host --user -q omarchy-restart-shell'
@@ -89,7 +99,7 @@ tools/phone-ssh 'systemd-run --machine=<user>@.host --user -q omarchy-restart-sh
 tools/phone-ssh 'systemctl --user -M <user>@.host start omamobile-usb-prompt'
 ```
 
-Expect: 0038 applied; `omamobile-usb` not running (its wants link starts it
+Expect: 0051 applied; `omamobile-usb` not running (its wants link starts it
 at the next boot). Then the owner locks and unlocks the phone, and
 `loginctl show-session 1 -p LockedHint` reads `yes` while locked (over SSH,
 which still works) and `no` after. **Stop** if it stays `no` while locked.
@@ -121,7 +131,7 @@ the timer stops the unit and the USB network returns. Rollback:
 Re-arm the dead-man timer as in U2. The owner locks the phone (power key):
 the laptop loses the link. The owner unlocks: the link comes back without a
 question. Check over `--fresh`, stop the timer. **Stop** if the link stays
-up while locked (patch 0038 or the daemon), or doesn't come back at unlock.
+up while locked (patch 0051 or the daemon), or doesn't come back at unlock.
 
 ### U4. File transfer (risk: low)
 
@@ -159,8 +169,8 @@ transfer, 3 Both) presses the newest toast's button.
 
 - **U1 pass.** umtp-responder 1.8.1-1, omamobile-usb 0.1.0,
   omamobile-omarchy installed (the fork's build, where the same patch was
-  0035 in 0.1.53; renumbered 0038 in 0.1.54 here, after upstream's 0.1.53
-  and the 0035 of the open #1092); 33 Omarchy patches applied, it among
+  0035 in 0.1.53; it is 0051 in 0.1.67 here, after the numbers main and open
+  pull requests have taken since); 33 Omarchy patches applied, it among
   them; after `omarchy-restart-shell` the hint read `no` (unlocked).
 - **U2, three findings, then pass on 0.1.2.**
   1. The prompt's user unit wasn't running: its wants link acts at the next
@@ -214,3 +224,23 @@ question); U5's first half passes (unplugging ends the choice, a plug-in
 while locked gives no data, the unlock asks again). No suspend fell in this
 window (no `PM: suspend` line), so locked-and-suspended is not covered yet.
 The service was left running, the dead-man timer stopped.
+
+**2026-11-29, `7.3.0-rc6-omamobile-crypt1-gf3a11a5f5062`, omamobile-usb 0.1.4
+(the review's sandbox for umtprd).** Built on the phone (its `check()`
+passed there) and installed from a transient unit under a 5-minute dead-man
+timer. The upgrade restarted the daemon, which went to charging only and
+asked; nobody tapped in time, so the timer stopped the unit and the USB
+network came back, as it should. Second run: Both chosen from a transient
+`omamobile-usb mode both`, SSH back after a fresh login, the timer stopped.
+- The drop-in `/run/systemd/system/omamobile-usb-mtp@<user>.service.d/50-storages.conf`
+  binds the five folders; `systemctl show` reads `ProtectHome=tmpfs`,
+  `PrivateNetwork=yes`, an empty `CapabilityBoundingSet`,
+  `RestrictNamespaces=yes` and those five `BindPaths`.
+- umtprd runs as the user with `CapEff` and `CapBnd` 0. In its mount
+  namespace `/home` holds only the user's folder, and that only Documents,
+  Downloads, Music, Pictures and Videos; its network namespace has only `lo`.
+- A link `Documents/zz-sshlink-test -> ~/.ssh` resolves outside and is "No
+  such file or directory" inside (removed afterwards).
+- From the laptop: `mtp-detect` reads model "OnePlus 7T Pro" and the five
+  storages; `mtp-sendfile` wrote a file into Documents, owned by the user,
+  mode 644 (removed afterwards).

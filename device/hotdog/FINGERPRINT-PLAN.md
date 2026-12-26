@@ -1,20 +1,15 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Fingerprint plan (hotdog / SM8150): fingerprint unlock on the lock screen
 
-**Status (2026-11-29): the OxygenOS cycle runs on the phone** (§8.5):
-8 of 8 unlocks on the first touch, about 260-380 ms from touch to match,
-where the cycle of 2026-11-04 needed about five touches. The goodix-fp
-`ui_disappear` change runs as a module in `updates/` until a kernel
-carries it (the fork's `omamobile-hotdog-pr/04-fingerprint`,
-`0dddf43fac33`); `omamobile-device-hotdog` 0.1.29,
-`omamobile-shell` 0.2.161.
-
-**Status (2026-11-28): the capture cycle rewritten to be OxygenOS 10's**
-(§8): unlock needed about five touches with the cycle of 2026-11-04, and
-§8 says why. Written and built on the laptop; its runbook (§8.4) has not
-run yet. Kernel commit on `omamobile-hotdog-fp-cycle`
-(`~/omamobile-kernel/wt-hotdog-fp-cycle`), `omamobile-device-hotdog`
-0.1.29, `omamobile-shell` 0.2.161.
+**Status (2026-11-29): the capture cycle is OxygenOS 10's, and it runs on
+the phone** (§8, results in §8.5): 8 of 8 unlocks on the first touch,
+about 260-380 ms from touch to match, where the cycle of 2026-11-04 needed
+about five touches. `omamobile-device-hotdog` 0.1.27 and `omamobile-shell`
+0.2.165 (the run used the same changes built from the integration tree as
+0.1.29 and 0.2.161, commit `f9fb7320`, §8.5). The goodix-fp `ui_disappear`
+change is the fork's `omamobile-hotdog-pr/04-fingerprint`
+(`0dddf43fac33`); until a kernel carries it, it runs as a module in
+`updates/`.
 
 **Status (2026-11-05): works** from the kernel and the package, with no hand
 steps (§7 Results). The rest of this section is the plan as written before
@@ -89,7 +84,7 @@ turned off as unused. A Linux node that claims that QUP would still take it
 | libfprint `omamobile_udfps` | reused unchanged | `packages/libfprint` |
 | Shell target (`omamobile.fingerprint`) | reused; reads the bridge's `state.json` | `packages/omamobile-shell` |
 | goodix-fp kernel driver | **changed**: `oneplus,hotdog-udfps` compatible, root-only `notify` attribute for the HAL's display/touch events (event numbers are module parameters, unconfirmed) | `drivers/misc/goodix-fp.c` |
-| Panel HBM | **new**: `hbm` attribute on the DSI device (`/sys/bus/mipi-dsi/devices/*/hbm`), stock sequences, off by itself after `hbm_timeout_ms` (3 s), refused while the panel is off, backlight restored after | `drivers/gpu/drm/panel/panel-samsung-oneplus-dsc.c` |
+| Panel HBM | **new**: `hbm` attribute on the DSI device (`/sys/bus/mipi-dsi/devices/*/hbm`), stock sequences, off by itself after `hbm_timeout_ms` (3 s), refused while the panel is off, backlight restored after | `drivers/gpu/drm/panel/panel-samsung-s6e3hc2.c` |
 | `/dev/qseecom` | **new**: `qcom_qseecom_compat`, a subset of downstream's ioctl ABI on mainline SCM calls, buffers from `qseecom_mem` as dma-bufs; allow-lists for TAs and listeners, empty by default; RPMB listener refused unless `allow_rpmb` | `drivers/firmware/qcom/qcom_qseecom_compat.c`, `qcom_scm.c` (raw call export) |
 | DT | **new**, all `disabled` | `sm8150-oneplus-hotdog.dts`; enabled by [`overlays/fp-sensor.dtso`](overlays/fp-sensor.dtso) and [`overlays/qseecom-compat.dtso`](overlays/qseecom-compat.dtso) |
 | ion | **new**: LD_PRELOAD shim, `/dev/ion` allocations become compat dma-bufs | `fingerprint/omamobile-fp-ion-shim.c` |
@@ -349,6 +344,28 @@ comes only after F10 passes.
 
 ## 7. Results
 
+**2026-11-27, the qseecom driver as revised for linux-omamobile#283's
+review, RAM-booted** (`7.3.0-rc6-omamobile-prtest2-gd8605e53486d`, the
+stacked pull-request branches with #283's head; `boot_a` unchanged,
+`fastboot boot`, the owner's yes). The review asked the driver to look the
+TA's name up after the load and refuse unless QSEE knows it by the id the
+load returned. As written, that refused every load: `TA gfp9558: the
+image loaded as app id 3, but the lookup of gfp9558 failed (-2):
+refused`, then `shut down app id 3`, the HAL's retry the same with app id
+4, and `GF_ERROR_OPEN_TA_FAILED`. QSEE registers a TA under the name in
+its signed image's metadata, and the Goodix TA's says `n=fingerprint`
+(its `.b03` segment): `gfp9558` is only the name the HAL loads it by. The
+fix (a fixup to #283's driver commit) adds `app_signed_names`,
+`client:signed` pairs that both lookups use; the package sets
+`gfp9558:fingerprint`. With it, after a reboot (the runner starts once
+per boot): `loaded TA gfp9558 (signed as fingerprint), app id 3`, the
+service active, no failed units, and the owner's finger unlocked the lock
+screen. The older driver on `boot_a` (`-crypt1-gf3a11a5f5062`) logs
+`unknown parameter 'app_signed_names' ignored` and loads the TA as before.
+The run had the owner's RPMB opt-in on (F7, decided 2026-11-04:
+`allow_rpmb=Y` and the consent file), so the driver's probe line ends
+`RPMB allowed`.
+
 **2026-11-05, the stack from the kernel and the package**
 (`7.3.0-rc6-omamobile-push1-g41a6c1235a0b`, `omamobile-device-hotdog`
 0.1.2): `boot_a` flashed with that kernel (fastboot, tries back to 7), no
@@ -461,7 +478,10 @@ TrustZone and modem images are the phone's. The `.ops` (md5 as in its
   `vendor.goodix.hardware.biometrics.fingerprint@2.1.so`). The service
   checks `persist.vendor.oem.fp.version` against the module's version.
   `qseecomd` and `libQSEEComAPI.so` are in `vendor/`.
-- **The TA is `gfp9558`** (U1). `goodix::initCustomizedParams` writes the
+- **The TA is `gfp9558`** (U1), signed as `fingerprint`: QSEE knows it by
+  the name in its metadata segment (`n=fingerprint`), so the compat
+  driver's lookups need `app_signed_names=gfp9558:fingerprint` (Results,
+  2026-11-27). `goodix::initCustomizedParams` writes the
   name byte by byte (no plain string), and `CaEntry::startTap` tries
   `QSEECom_start_app(…, path, "gfp9558", 0x1000)` for each of
   `TA_PATH_LIST`: `/vendor/firmware_mnt/image`, `/system/etc/firmware`,
@@ -632,7 +652,7 @@ is there, as for any hand-installed module.)
 **C2, the new cycle (one reboot; risk medium).** Announce first: while the
 lock screen waits for a finger the panel is in HBM with a dim layer over
 it, so the screen looks the same but the panel runs at full brightness.
-Install `omamobile-device-hotdog` 0.1.29 and `omamobile-shell` 0.2.161
+Install `omamobile-device-hotdog` 0.1.27 and `omamobile-shell` 0.2.165
 (keep the old packages for the rollback), reboot. Then lock, and unlock 20
 times, each a plain touch. Expect in `journalctl -u omamobile-fp-hotdog`:
 `screen on`, then per touch `ui_ready N ms after the press` with N from
@@ -654,6 +674,22 @@ journal; then the first unlock after the screen comes on works.
 
 ### 8.5 Results (2026-11-29, `7.3.0-rc6-omamobile-crypt1-gf3a11a5f5062`)
 
+- **Builds:** C2 to C4 ran on `omamobile-device-hotdog` 0.1.29 and
+  `omamobile-shell` 0.2.161, local builds from the integration tree at
+  `f9fb7320` (branch `oneplus-7t-pro` of
+  [johannSo/omarchy-mobile-oneplus-7t-pro](https://github.com/johannSo/omarchy-mobile-oneplus-7t-pro/commit/f9fb7320a7a239befbc6257537219d51168e6dc9)).
+  Its bridge, ION shim, runner, unit and the shell's
+  `omamobile.fingerprint` plugin are byte for byte the ones in #931 and
+  #932; the device package's build also carried uncommitted pop-up and
+  Waydroid changes, which touch no fingerprint file, and the local version
+  number. One fingerprint file differs:
+  `vendor/modprobe.d/omamobile-fp-hotdog.conf` at `f9fb7320` has no
+  `app_signed_names=gfp9558:fingerprint` line (added here in device-hotdog
+  0.1.23, 2026-11-27), and the run kernel's `qcom_qseecom_compat` (built
+  2026-11-20) has no `app_signed_names` parameter: its driver is from
+  before linux-omamobile#283's signed-name check. So this run tests the
+  capture cycle only, not the signed-name pair; that rests on the
+  2026-11-27 RAM boot (§7).
 - **C0:** passed. `omamobile-shell` 0.2.160, `omamobile-device-hotdog`
   0.1.28, no hand copies (every `omamobile.*` plugin a link into the
   package, `pacman -Qkk` clean).
@@ -691,4 +727,3 @@ journal; then the first unlock after the screen comes on works.
   - The CDSP (`domain 3`) errors at the HAL's start, as before.
   - Five display bad boots in a row before C2 could run (CAMERA-NEXT §3,
     "bad RAM boot"), described there.
-

@@ -3,6 +3,175 @@
 
 Part of [the review lessons](../LESSONS.md), which says how they are used and how they grow.
 
+- **L-454. A test that can't fail, or that reads the host, is not a test.**
+  Three in one round: device-raven's new line grepped a variable that
+  doesn't exist in a file that doesn't exist, behind `2>/dev/null` (#401); a
+  "not installed" case put `/usr/bin` after its fakes, so `shutil.which`
+  found the phone's real binary (#408); and a proposed layout check would
+  have read `/usr/share/X11/xkb` on the build machine (#413). *Check:* the
+  path and the pattern exist at the head (mutate once); a probe's `PATH`
+  holds only fakes; a generated-file check reads an input pinned in the
+  repository with its version. Extends L-234 and L-410. *From:* #401, #408,
+  issue #413, round 39, 2026-11-03.
+  Again in round 44: a "some `c N:*` line exists" pattern on #493 matched
+  unrelated wildcard lines (`c 5:*`, `c 136:*`); found by deleting the line
+  under test.
+  Again in round 45: #501's "reaches the MANIFEST" case read what its stub
+  `docker` printed, so it proved the plumbing and not the producer, and #505's
+  `tests/dipper-probe` checked that its needles are in `initramfs-inside.sh`,
+  always true, instead of feeding the real `initramfs/init` through the patch
+  step.
+- **L-467. `RestartPreventExitStatus=` covers the main process only; a
+  pre-start refusal that must not be retried uses `ExecCondition=`.** #371's
+  `ExecStartPre=` check exited 3 with `RestartPreventExitStatus=3`; on
+  systemd 262 that pair restarted five times, as without the line, while
+  `ExecCondition=` with exit 3 skipped the start with no restart. *Check:*
+  for any "a refusal isn't retried" claim, find which process exits, and
+  reproduce it with `systemd-run --user -p Restart=on-failure …` in a
+  minute. Extends L-174 and L-454. *From:* #371, round 40, 2026-11-04.
+- **L-468. A cleanup added to one exit function covers only the exits that
+  call it.** #424 released the modem's sleep block in `refuse()`, but a
+  failing first `modprobe` exits through `set -e` before any driver loads
+  and keeps the block, the #390 symptom. *Check:* list every exit of the
+  script before the guarded step (refusals, `set -e` failures, `exit`) and
+  ask which ones the cleanup misses. Extends L-14. *From:* #424, round 40,
+  2026-11-04.
+- **L-469. A udev rule keyed on a kernel name pattern is checked against
+  every device the subsystem creates under that name.**
+  `KERNEL=="hci[0-9]*"` also matched the per-connection `hci0:N` devices, so
+  each Bluetooth connection started the address unit and left a failed one;
+  `DRIVERS==` didn't help. *Check:* read the subsystem's `struct
+  device_type` names and require `ENV{DEVTYPE}==` where there is more than
+  one. *From:* #423, round 40, 2026-11-04.
+- **L-470. A Quickshell `FileView` fix for a file that doesn't exist yet
+  re-arms the watch, not just the first read; and a poll "until the file
+  appears" is checked on phones where it never does.**
+  `updateWatchedFiles()` runs only when `path` or `watchChanges` changes and
+  a failed `addPath()` isn't retried, so #425's timer would load the state
+  once and then follow nothing, while polling forever on phones without the
+  fingerprint stack. *Check:* read `src/io/fileview.cpp` at the phone's
+  Quickshell version and walk the scenario (no directory, file created, then
+  a change), and list the devices where the awaited file is never created.
+  Extends L-289 and L-302. *From:* #425, round 41, 2026-11-05.
+- **L-495. A port of a hang-safe start script carries every guard of the
+  original, not only the marker.** #453 kept cheetah's hang marker but dropped
+  the "AoC already online" exit and the `/run` firmware marker, so a retry
+  could load firmware into a running AoC. *Check:* list every early `exit` in
+  the script the port follows and confirm each exists or is answered. Extends
+  L-170 and L-232. *From:* #453, round 42, 2026-11-07.
+- **L-496. A script that writes a module parameter at boot loads the module
+  first or orders itself after it.** #438's unit wrote
+  `/sys/module/gs_dsim_cmd/parameters/allow_tx` with nothing ordering it after
+  udev's autoload. *Check:* for each `/sys/module/<m>/parameters/` write, find
+  the `modprobe <m>` or `After=` before it, and what the failure path leaves.
+  *From:* #438, round 42, 2026-11-07.
+- **L-497. A helper added beside a bundled tool goes into the bundle with
+  it.** #467 added `tools/phone-ssh-proxy` next to `phone-ssh`, which
+  `tools/make-bundle` ships; the bundle's copy would lose the feature or fail.
+  *Check:* for each new file a bundled tool calls, `grep -n provision_tools
+  tools/make-bundle` and `tests/make-bundle-keys`. Extends L-421. *From:*
+  #467, round 42, 2026-11-07.
+- **L-498. An extracted Omarchy package is read through its own `usr/bin`.**
+  `usr/share/omarchy/bin/*` are absolute links to `/usr/bin`, and the review
+  laptop runs Omarchy, so a grep or patch on the extracted `bin/` reads, or
+  writes, the host's files; one grep this round answered from the laptop.
+  *Check:* replace each absolute link with the package's copy first (`find
+  -type l -lname '/*'` empty). Extends L-454. *From:* #471, round 42,
+  2026-11-07.
+- **L-499. A stand-in named after an upstream stage replaces it in every
+  release that calls that name, the pinned one included.** #471's
+  `omarchy-update-system-pkgs` looked 4.5-only, but 4.0.6's `omarchy-update`
+  calls it too. *Check:* grep each Omarchy version's `usr/bin` for callers,
+  and compare the stand-in's environment with the original's (`LC_ALL=C`).
+  Extends L-233. *From:* #471, round 42, 2026-11-07.
+- **L-500. A base-system requirement a new upstream release adds is checked
+  everywhere the release enforces it.** #447 reported one migration, but the
+  same `/run 755` check guards 4.5's update inhibitor and an AbortOnFail hook
+  on `omarchy-settings` (the downgrade path). *Check:* grep the release's
+  packages, `libalpm/hooks` included, for the helper's callers before calling
+  a workaround migration-only. *From:* issue #447 with #437, round 42,
+  2026-11-07.
+- **L-501. A file capability set during a rootless image build is checked by
+  `CapEff` on the phone, not `getcap`.** #429's contributor showed a
+  capability written under `unshare -Ur` is a namespaced v3 xattr: `getcap`
+  lists it, the process gets `CapEff 0`. *Check:* a phone-side re-apply, or
+  `CapEff` of the running process on an image-installed phone. Corrects
+  L-459's check. *From:* #429, round 42, 2026-11-07.
+- **L-502. A "keep it until confirmed" change in a bridge is checked for what
+  clears an object whose confirmation can't arrive.** #461 keeps a call Active
+  when sitd drops it mid-release, while sitd only drops ended calls. *Check:*
+  list every way the daemon removes the object and the state the bridge is
+  left in. Extends L-302. *From:* #461, round 42, 2026-11-07.
+- **L-535. A patch that turns "a touch wakes" into "a touch is swallowed while
+  dark" changes what a stale dark flag costs.** Before #420's 0029, a lock
+  whose `displayDark` outlived the dark screen still woke on a touch; after
+  it, every touch is ignored until the lock's own wake clears the flag.
+  *Check:* list every path that can light the panel (power key, idle, call
+  watcher, Hyprland's own DPMS wakes, package version skew) and confirm each
+  clears the flag (here through `omarchy-shell lock wake`); where a skew can
+  light it without clearing it, ask for a `conflicts=` between the packages.
+  Extends L-161 and L-235. *From:* #420, round 44, 2026-11-08.
+- **L-536. A guard that reads a display-synced sensor is checked for what the
+  sensor does with the display off.** omamobile-sensors' TMD3719 converts only
+  with the display state the HAL sends, the proxy sends "off" when the DSI
+  connector is off, and it keeps `ProximityNear` across releases, so #420's
+  pocket guard, claimed only while dark, may never read or may read stale.
+  *Check:* grep the backend for `DISPLAY_SYNCED` or its equivalent and the
+  proxy's `_release` before accepting a sensor-based guard, and ask for a
+  covered and an uncovered run with the panel off. Extends C-1. *From:* #420,
+  round 44, 2026-11-08.
+- **L-537. "Reads the state before it acts" is checked for the time between
+  the read and the act.** #463's `unlock` reads the lock state, then wakes,
+  presses Return and waits 2 s before typing the PIN; an unlock in that window
+  (fingerprint, the person holding the phone) sends the PIN and a Return to
+  the focused app. *Check:* for any tool that injects input, list the sleeps
+  and actions between its guard and the sensitive write, and ask for the guard
+  again right before the write. Extends L-161. *From:* #463, round 44,
+  2026-11-08.
+- **L-538. A stricter check on a vendor tool's stderr is tried on a real input
+  with the system tool alone.** #491 started failing a copy on any debugfs
+  message outside a small allow-list, in a tool every install runs from the
+  release bundle, and its tests used stand-ins and a synthetic image. *Check:*
+  run only the host's tool (not the PR's) with the PR's exact command, as the
+  same user, on a scratch copy of a real image; count the lines the filter
+  would reject, then delete the copy. *From:* #491, round 44 (0 rejected on
+  the 7 Pro's 260705 vendor image); 2026-11-08.
+- **L-539. A `--dry-run` that still writes local state is walked through every
+  runbook that pairs it with the real command.** `tools/release` runs
+  `repo-publish --dry-run stable` and then `stable`. On main the dry run
+  staged the new index, so the real promotion pruned stable's previous set at
+  every release (local stable: 45 files for 45 index entries); #492's record
+  fixes it, though the PR described only no-op dailies. *Check:* `git grep -n
+  -- '--dry-run' tools/release docs/` for each tool a PR changes, and run the
+  dry run and the real run back to back in the PR's test fixture. Extends
+  L-392. *From:* #492, round 44, 2026-11-08.
+- **L-540. LXC 7's cgroup2 device rules are one-polarity lists, so "allow
+  before deny" is not a rule, and a global `a` after our include is the
+  hazard.** In the default allowlist mode, `bpf_device_add()` drops every
+  specific deny rule; a global `allow = a` or `deny = a` sets the mode and
+  clears every earlier rule. Our request on issue #465 and #493's comment both
+  assumed first-match order. *Check:* for any LXC device rule change, read
+  `src/lxc/cgroups/cgroup2_devices.c` at the packaged LXC tag, and ask what
+  mode the list is in, whether any `b` rule allows, and what in the generated
+  config is processed after our include. Extends L-31 and C-1. *From:* #493
+  with issue #465, round 44, 2026-11-08.
+- **L-541. A dynamic char major hard-coded in a shipped package couples it to
+  the kernel's built-in driver set.** Binder's 507 on cheetah comes from the
+  extended dynamic range, so a kernel update that adds a built-in driver with
+  a dynamic major moves it, and #493's fail-closed check then takes Waydroid
+  down until the package changes. *Check:* any `major:minor` in package config
+  at or above 234 and outside `Documentation/admin-guide/devices.txt`'s fixed
+  list gets a path-based rule, a value generated at start, or an update plan.
+  *From:* #493, round 44, 2026-11-08.
+- **L-571. An allow line added because "Waydroid binds it" is checked for what
+  the node lets the container do to the host.** #493's `/dev/uhid` creates HID
+  devices that the host compositor reads, which is a way to inject input into
+  the host session; Android booted without it and logged nothing about it.
+  *Check:* for each new `lxc.cgroup2.devices.allow`, name the host object that
+  opening the node creates or reaches (uhid and uinput are host input, `kvm`
+  host CPU state, `mem` and `port` host memory and I/O), and ask for a failing
+  Android feature without it before it goes in. Extends L-540 and L-454.
+  *From:* #493, round 45, 2026-11-08.
 - **L-572. A lock added to an input handler is checked for what a holder that
   hangs does to every later press.** #508's `flock` without `-w` made a stuck
   short-press action freeze the power key for the session, where main would

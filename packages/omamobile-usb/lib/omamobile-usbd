@@ -14,10 +14,10 @@
 #   unlocked, charger  nothing to ask.
 #   before the first   the gadget stays as the initramfs set it up, so a
 #   session            phone whose session never starts can still be reached
-#                      over USB (as Android keeps USB before the first unlock).
+#                      over USB.
 #
 # Locked is logind's LockedHint on seat0's active session, which Omarchy's
-# lock sets (omamobile-omarchy 0.1.54, patch 0038). A computer is the USB power
+# lock sets (omamobile-omarchy 0.1.67, patch 0051). A computer is the USB power
 # supply's BC1.2 detection: usb_type SDP or CDP (a charger reads DCP). The
 # detection is the charger's own, so it works with the gadget unbound.
 #
@@ -31,9 +31,15 @@
 # "ask"), writable by root and the session user's group. A stop (systemctl
 # stop omamobile-usb) puts the USB network back, as it was before this ran.
 #
+# umtprd sees only the shared folders: its unit hides every home
+# (ProtectHome=tmpfs), and before each start this writes a drop-in for the
+# user's instance under /run/systemd/system that binds each shared folder
+# back in, so a link inside one that leads to ~/.ssh leads nowhere.
+#
 # Tests point it at fake trees: USB_GADGET, USB_UDC_CLASS, USB_SUPPLY_CLASS,
-# USB_BUS_DEVICES, USB_RUN, USB_CONF, USB_FAKE_SESSION (a file holding
-# "uid user yes|no", or empty for no session), USB_MONITORS=0, USB_ONCE=1.
+# USB_BUS_DEVICES, USB_RUN, USB_CONF, USB_UNIT_DIR, USB_FAKE_SESSION (a file
+# holding "uid user yes|no", or empty for no session), USB_MONITORS=0,
+# USB_ONCE=1.
 set -uo pipefail
 
 G=${USB_GADGET:-/sys/kernel/config/usb_gadget/g1}
@@ -47,6 +53,7 @@ MONITORS=${USB_MONITORS:-1}
 TICK=${USB_TICK:-30}
 CFG=$G/configs/c.1
 MTP_UNIT=omamobile-usb-mtp
+UNIT_DIR=${USB_UNIT_DIR:-/run/systemd/system}
 
 log() { echo "omamobile-usbd: $*" >&2; }
 
@@ -164,9 +171,13 @@ stop_mtp() {
 }
 
 # The owner's media folders (the XDG user dirs that exist, inside the home),
-# each a storage: never the whole home, whose dotfiles hold keys and config.
-storages() {
-  local home=$1 key dir name f=$1/.config/user-dirs.dirs
+# one per line, each a storage: never the whole home, whose dotfiles hold keys
+# and config, and never a folder in a hidden one (a user dir set to
+# $HOME/.local/..., or reached through a link to one). A name the unit's
+# drop-in or umtprd's configuration can't carry as it is (a quote, a
+# backslash, a colon, a percent sign) is left out.
+storage_dirs() {
+  local home=$1 key dir real f=$1/.config/user-dirs.dirs
   local -A xdg=([DOCUMENTS]=Documents [DOWNLOAD]=Downloads [MUSIC]=Music [PICTURES]=Pictures [VIDEOS]=Videos)
   if [[ -r $f ]]; then
     while IFS='=' read -r key dir; do
@@ -178,24 +189,48 @@ storages() {
   fi
   for key in DOCUMENTS DOWNLOAD MUSIC PICTURES VIDEOS; do
     dir=$home/${xdg[$key]}
-    [[ -d $dir && ! -L $dir && $dir != *\"* ]] || continue
-    [[ $(realpath -e -- "$dir" 2>/dev/null) == "$home"/* ]] || continue
-    name=${dir##*/}
-    printf 'storage "%s" "%s" "rw"\n' "$dir" "$name"
+    [[ -d $dir && ! -L $dir ]] || continue
+    [[ $dir == *[\"\\:%]* || $dir == *$'\n'* ]] && { log "MTP: $dir left out (a character the unit can't carry)"; continue; }
+    real=$(realpath -e -- "$dir" 2>/dev/null)
+    [[ $real == "$home"/* ]] || continue
+    [[ /${dir#"$home"/} == */.* || /${real#"$home"/} == */.* ]] && { log "MTP: $dir left out (a hidden folder)"; continue; }
+    echo "$dir"
   done
 }
 
+# The MTP unit hides every home (ProtectHome=tmpfs); this binds the shared
+# folders back in for USER's instance, and nothing else of the home exists
+# for umtprd. Reloads systemd only when the drop-in changed; drops other
+# users' drop-ins.
+write_mtp_dropin() {
+  local user=$1 dirs=$2 d f dir
+  d=$UNIT_DIR/$MTP_UNIT@$user.service.d f=$UNIT_DIR/$MTP_UNIT@$user.service.d/50-storages.conf
+  mkdir -p "$d" || return 1
+  {
+    echo "# Written by omamobile-usbd: the folders umtprd shares, bound into its"
+    echo "# otherwise empty /home (ProtectHome=tmpfs in the unit)"
+    echo "[Service]"
+    while IFS= read -r dir; do echo "BindPaths=\"$dir\""; done <<< "$dirs"
+  } > "$f.tmp" || return 1
+  for dir in "$UNIT_DIR/$MTP_UNIT@"*.service.d; do
+    [[ $dir == "$d" ]] || rm -rf -- "$dir"
+  done
+  if cmp -s "$f.tmp" "$f"; then rm -f "$f.tmp"; return 0; fi
+  mv "$f.tmp" "$f" && systemctl daemon-reload
+}
+
 write_mtp_conf() {
-  local home=$1 product="Omamobile" s
+  local home=$1 user=$2 product="Omamobile" dirs dir
   [[ -r $G/strings/0x409/product ]] && product=$(<"$G/strings/0x409/product")
-  s=$(storages "$home")
-  [[ -n $s ]] || { log "MTP: no media folders in $home"; return 1; }
+  dirs=$(storage_dirs "$home")
+  [[ -n $dirs ]] || { log "MTP: no media folders in $home"; return 1; }
+  write_mtp_dropin "$user" "$dirs" || { log "MTP: the unit's drop-in could not be written"; return 1; }
   {
     echo "# Written by omamobile-usbd for this session; replaced at every start"
     echo "loop_on_disconnect 1"
     echo "show_hidden_files 0x0"
     echo "umask 022"
-    echo "$s"
+    while IFS= read -r dir; do printf 'storage "%s" "%s" "rw"\n' "$dir" "${dir##*/}"; done <<< "$dirs"
     echo "manufacturer \"Omamobile\""
     echo "product \"${product//\"/}\""
     echo "serial \"omamobile\""
@@ -225,7 +260,7 @@ start_mtp() {
   if ! mountpoint -q "$FFS"; then
     mount -t functionfs -o "uid=$uid,gid=$gid,rmode=0700,fmode=0600" mtp "$FFS" || { log "MTP: FunctionFS mount failed"; return 1; }
   fi
-  write_mtp_conf "$home" || return 1
+  write_mtp_conf "$home" "$user" || return 1
   systemctl start "$MTP_UNIT@$user.service" || { log "MTP: umtprd did not start"; return 1; }
   [[ -e $FFS/ep1 ]] || { log "MTP: umtprd wrote no descriptors"; stop_mtp; return 1; }
 }

@@ -5,7 +5,7 @@
 # the phone needs.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-for f in PKGBUILD build install bin/* lib/omamobile-fp-hotdog-chroot libexec/omamobile-hotdog-sim-select \
+for f in PKGBUILD install bin/* lib/omamobile-fp-hotdog-chroot libexec/omamobile-hotdog-sim-select \
     libexec/omamobile-hotdog-modem-recovery libexec/omamobile-hotdog-sleep \
     libexec/omamobile-hotdog-sensors-root libexec/omamobile-hotdog-sensors-ready; do bash -n "$f"; done
 python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' libexec/omamobile-hotdog-call-audio
@@ -30,6 +30,7 @@ grep -cx 'install -Dm755 lib/omamobile-fp-hotdog-chroot "$fp/omamobile-fp-hotdog
 echo "ok - the shell finds the fingerprint runner"
 python3 -B test/call-audio.py
 echo "ok - call audio routes and restores"
+python3 -B test/sar.py
 # The SIM selection against a recorded card status (no ICCID in it): it
 # activates slot 1's USIM, and does nothing (exit 2: look again later) when a
 # session exists or no SIM is inserted
@@ -75,7 +76,7 @@ rc=0; PATH=$fake:$PATH FAKE_STATUS=$fake/status FAKE_LOG=$fake/log libexec/omamo
 [[ ! -s $fake/log && $rc == 2 ]] || { echo "not ok - SIM selection with no SIM"; exit 1; }
 rm -rf "$fake"
 echo "ok - SIM selection"
-for f in libexec/omamobile-hotdog-popup libexec/omamobile-hotdog-call-audio; do
+for f in libexec/omamobile-hotdog-popup libexec/omamobile-hotdog-call-audio libexec/omamobile-hotdog-sar; do
   python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' "$f"
 done
 grep -c "ALLOWED_HALL_WRITES = {0x00, 0x01, 0x07, 0x08}" libexec/omamobile-hotdog-popup >/dev/null ||
@@ -164,6 +165,75 @@ took = (time.monotonic() - t0) * 1000
 assert ok and 400 < took < 600, ("end stop", took)
 PY
 echo "ok - pop-up drop protection"
+# A stop: SIGTERM ends the daemon and its finally lowers the camera, and the
+# handler sets no Event (Event.set() in a handler can deadlock with the
+# Event.wait() it interrupted). The fake fall watch reports a fall on every
+# pass, so the loop waits in the fall branch, where a stop used to land.
+python3 -B - <<'PY'
+import signal, subprocess, sys, textwrap, time
+child = textwrap.dedent("""
+    import importlib.machinery, importlib.util, os, sys, threading
+    class CheckedEvent(threading.Event):
+        waiting = None
+        def wait(self, timeout=None):
+            self.waiting = threading.get_ident()
+            try:
+                return super().wait(timeout)
+            finally:
+                self.waiting = None
+        def set(self):
+            if self.waiting == threading.get_ident():
+                print("reentrant set", flush=True)
+                os._exit(3)
+            super().set()
+    threading.Event = CheckedEvent
+    loader = importlib.machinery.SourceFileLoader("popup", "libexec/omamobile-hotdog-popup")
+    spec = importlib.util.spec_from_loader("popup", loader)
+    m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+    m.ENABLE = "/"
+    m.log = lambda *a: None
+    m.Hall = lambda: None
+    stopped = [False]
+    class Motor:
+        def move(self, hall, conf, to, abort=None):
+            if to == "down" and stopped[0]:
+                print("lowered", flush=True)
+            return True
+    m.Motor = Motor
+    class Fall:
+        def __init__(self, conf):
+            self.fell = CheckedEvent(); self.n = 0
+        def ensure(self, on):
+            self.n += 1
+            if self.n == 3:
+                print("running", flush=True)
+            self.fell.set()
+        def wait_ready(self): pass
+        def stop(self): pass
+    m.FallWatch = Fall
+    m.position = lambda hall, conf: ("up", -300, -10)
+    m.front_sensor_state = lambda: "active"
+    real = m.signal.signal
+    def wrap(sig, handler):
+        def h(*a):
+            stopped[0] = True
+            handler(*a)
+        real(sig, h)
+    m.signal.signal = wrap
+    sys.exit(m.cmd_daemon())
+""")
+p = subprocess.Popen([sys.executable, "-B", "-c", child], stdout=subprocess.PIPE, text=True)
+assert p.stdout.readline().strip() == "running", "the daemon's loop did not start"
+time.sleep(0.5)
+p.send_signal(signal.SIGTERM)
+try:
+    out, _ = p.communicate(timeout=3)
+except subprocess.TimeoutExpired:
+    p.kill()
+    sys.exit("the daemon did not end on SIGTERM")
+assert p.returncode == 0 and "lowered" in out, ("stop", p.returncode, out)
+PY
+echo "ok - pop-up daemon stops on SIGTERM and lowers the camera"
 # The alert slider: top Silent, middle Vibrate, bottom Ring (ABS_SND_PROFILE
 # 0, 1, 2) onto feedbackd's profiles; the ioctl reads ABS_SND_PROFILE; udev
 # gives the device to the seat's user before 73-seat-late.
@@ -200,9 +270,32 @@ grep -c "^depends=(.* modemmanager[ )]" PKGBUILD >/dev/null || { echo "not ok - 
 [[ ! -e vendor/systemd/user/default.target.wants/mmsd-tng.service ]] && ! grep -c "^depends=(.* mmsd-tng[ )]" PKGBUILD >/dev/null ||
   { echo "not ok - mmsd-tng is an optdepends without a wants link until #936"; exit 1; }
 echo "ok - wants links"
-grep -cx 'ExecStart=/usr/lib/omamobile/hotdog/rmtfs -r -P -s' vendor/systemd/system/omamobile-rmtfs.service >/dev/null ||
+grep -cx 'ExecStart=/usr/bin/rmtfs -r -P -s' vendor/systemd/system/omamobile-rmtfs.service >/dev/null ||
   { echo "not ok - rmtfs must run read-only (-r)"; exit 1; }
 echo "ok - rmtfs read-only"
+# The modem's file services come from the shared packages (#1215): this
+# package ships no copy of its own, runs them from /usr/bin with its own
+# units, and never beside the shared packages' units
+grep -c "^depends=(.* rmtfs 'tqftpserv>=1.3'[ )]" PKGBUILD >/dev/null &&
+  grep -cx 'ExecStart=/usr/bin/tqftpserv' vendor/systemd/system/omamobile-tqftpserv.service >/dev/null &&
+  grep -cx 'Conflicts=rmtfs.service' vendor/systemd/system/omamobile-rmtfs.service >/dev/null &&
+  grep -cx 'Conflicts=tqftpserv.service' vendor/systemd/system/omamobile-tqftpserv.service >/dev/null &&
+  [[ ! -e build && ! -e vendor/systemd/system/multi-user.target.wants/rmtfs.service && \
+     ! -e vendor/systemd/system/multi-user.target.wants/tqftpserv.service ]] ||
+  { echo "not ok - the modem's file services must be the shared packages, run by this package's units only"; exit 1; }
+echo "ok - rmtfs and tqftpserv from the shared packages"
+# The sensors PD needs /sys/project_info, which hexagonrpc serves since then
+grep -c "^depends=(.* 'hexagonrpc>=0.5.0.r20.gda7a374'[ )]" PKGBUILD >/dev/null ||
+  { echo "not ok - depends on the hexagonrpc that serves /sys/project_info"; exit 1; }
+echo "ok - a hexagonrpc that serves /sys/project_info"
+# tqftpserv runs as root and takes requests from any local QRTR socket: 1.3
+# keeps a path inside its read-write directory, and the sandbox leaves only
+# that directory writable
+for line in ProtectSystem=strict ReadWritePaths=/var/lib/tqftpserv NoNewPrivileges=yes; do
+  grep -cx "$line" vendor/systemd/system/omamobile-tqftpserv.service >/dev/null ||
+    { echo "not ok - omamobile-tqftpserv.service must have $line"; exit 1; }
+done
+echo "ok - tqftpserv 1.3 or later, sandboxed"
 # Shutdown: rmtfs -s stops the modem on SIGTERM, and that stop sent the SoC
 # to its crash dump with the root file system read-write (MODEM-PLAN R9).
 # The unit ends rmtfs with SIGKILL after turning the modem's recovery off,
@@ -241,11 +334,10 @@ awk '/^If\.mic \{/ { inmic = 1 } !inmic && !/^[[:space:]]*#/ && /AIF1_CAP|AMIC|A
     ucm2/OnePlus/hotdog/HiFi.conf ||
   { echo "not ok - a codec control in HiFi.conf outside If.mic"; exit 1; }
 echo "ok - UCM capture half conditional"
-stage=$(mktemp -d) build=$(mktemp -d)
-trap 'rm -rf "$stage" "$build"' EXIT
-: > "$build/rmtfs"; : > "$build/tqftpserv"
-./install "$stage" "$build" >/dev/null
-for f in usr/lib/omamobile/hotdog/rmtfs usr/lib/omamobile/hotdog/tqftpserv usr/bin/omamobile-hotdog-bt-addr \
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+./install "$stage" >/dev/null
+for f in usr/bin/omamobile-hotdog-bt-addr \
     usr/lib/systemd/system/multi-user.target.wants/omamobile-rmtfs.service \
     usr/lib/udev/rules.d/10-omamobile-storage.rules etc/pacman.d/omamobile-mirrorlist \
     "usr/share/alsa/ucm2/conf.d/sm8150/OnePlus 7T Pro.conf" usr/share/alsa/ucm2/OnePlus/hotdog/HiFi.conf \
@@ -253,7 +345,7 @@ for f in usr/lib/omamobile/hotdog/rmtfs usr/lib/omamobile/hotdog/tqftpserv usr/b
     usr/lib/systemd/system/multi-user.target.wants/omamobile-fp-hotdog.service \
     usr/lib/systemd/system/fprintd.service.d/omamobile-udfps.conf \
     usr/lib/modprobe.d/omamobile-fp-hotdog.conf etc/pam.d/omarchy-lock-fingerprint \
-    usr/share/wireplumber/wireplumber.conf.d/51-omamobile-hotdog-mic.conf \
+    usr/share/wireplumber/wireplumber.conf.d/51-omamobile-hotdog-audio.conf \
     usr/lib/omamobile/hotdog/omamobile-hotdog-popup usr/lib/systemd/system/omamobile-hotdog-popup.service \
     usr/lib/omamobile/hotdog/omamobile-hotdog-modem-recovery \
     usr/lib/udev/rules.d/70-omamobile-dma-heap.rules usr/share/libcamera/configuration.yaml \
@@ -261,6 +353,16 @@ for f in usr/lib/omamobile/hotdog/rmtfs usr/lib/omamobile/hotdog/tqftpserv usr/b
     usr/lib/systemd/system/omamobile-hotdog-sensors.service usr/lib/udev/rules.d/81-omamobile-hotdog-sensors.rules; do
   [[ -e $stage/$f ]] || { echo "not ok - install misses $f"; exit 1; }
 done
+# The S16LE rule covers both halves of the sound card, as installed: the
+# speakers (alsa_output) played 48 dB low at S24_LE, the microphones
+# (alsa_input) recorded noise (MIC-PLAN M7)
+wp=$stage/usr/share/wireplumber/wireplumber.conf.d/51-omamobile-hotdog-audio.conf
+cmp -s wireplumber/51-omamobile-hotdog-audio.conf "$wp" &&
+  grep -cx '      { node.name = "~alsa_output.platform-sound.\*" }' "$wp" >/dev/null &&
+  grep -cx '      { node.name = "~alsa_input.platform-sound.\*" }' "$wp" >/dev/null &&
+  grep -cx '        audio.format = "S16LE"' "$wp" >/dev/null ||
+  { echo "not ok - the installed S16LE rule must match both alsa_output and alsa_input"; exit 1; }
+echo "ok - the sound card's playback and capture run at S16LE"
 [[ ! -e $stage/etc/systemd/system/ModemManager.service && ! -L $stage/etc/systemd/system/ModemManager.service ]] ||
   { echo "not ok - ModemManager is masked"; exit 1; }
 [[ $(readlink "$stage/usr/lib/systemd/system/multi-user.target.wants/ModemManager.service") == ../ModemManager.service ]] ||
@@ -274,6 +376,13 @@ grep -cx 'After=omamobile-rmtfs.service omamobile-tqftpserv.service' \
 [[ -x $stage/usr/lib/omamobile/hotdog/omamobile-hotdog-call-audio && \
    $(readlink "$stage/usr/lib/systemd/user/default.target.wants/omamobile-hotdog-call-audio.service") == ../omamobile-hotdog-call-audio.service ]] ||
   { echo "not ok - call audio service"; exit 1; }
+# The SAR sensor's state service starts at boot, unprivileged
+[[ -x $stage/usr/lib/omamobile/hotdog/omamobile-hotdog-sar && \
+   $(readlink "$stage/usr/lib/systemd/system/multi-user.target.wants/omamobile-hotdog-sar.service") == ../omamobile-hotdog-sar.service ]] &&
+  grep -cx 'DynamicUser=yes' "$stage/usr/lib/systemd/system/omamobile-hotdog-sar.service" >/dev/null &&
+  grep -cx 'CapabilityBoundingSet=CAP_NET_ADMIN' "$stage/usr/lib/systemd/system/omamobile-hotdog-sar.service" >/dev/null ||
+  { echo "not ok - SAR service"; exit 1; }
+echo "ok - the SAR service starts at boot, unprivileged but for CAP_NET_ADMIN (the Wi-Fi limit)"
 # The sensors: hexagonrpcd follows the SLPI's FastRPC node (udev starts it,
 # the device's removal stops it), and its root is built read-only
 grep -cx 'BindsTo=dev-fastrpc\\x2dsdsp.device' "$stage/usr/lib/systemd/system/omamobile-hotdog-sensors.service" >/dev/null &&
@@ -292,20 +401,12 @@ grep -cx '    mode: gpu' libcamera/configuration.yaml >/dev/null || { echo "not 
 grep -c 'SUBSYSTEM=="dma_heap".*GROUP="video".*TAG+="uaccess"' vendor/udev/rules.d/70-omamobile-dma-heap.rules >/dev/null ||
   { echo "not ok - dma-heap access"; exit 1; }
 echo "ok - camera software ISP"
-# The cameras for Waydroid: the list is staged, parses, and keeps the order
-# Android numbers them in (main first, the front camera last)
-[[ -f $stage/usr/share/omamobile/waydroid/cameras.conf ]] || { echo "not ok - Waydroid camera list not staged"; exit 1; }
-if [[ -f ../omamobile-waydroid/lib/omamobile-waydroid-camera ]]; then
-  out=$(python3 -I ../omamobile-waydroid/lib/omamobile-waydroid-camera check-conf waydroid/cameras.conf) ||
-    { echo "not ok - Waydroid camera list does not parse"; exit 1; }
-  [[ $(sed -n 's|^ */dev/video\([0-9]*\)  *\([a-z-]*\) .*|\1 \2|p' <<<"$out" | tr '\n' ' ') == "60 main 61 ultrawide 62 tele 63 front " ]] ||
-    { echo "not ok - Waydroid camera order: $out"; exit 1; }
-fi
-echo "ok - Waydroid camera list"
 # Fingerprint: the compat driver loads only the two trusted apps, and the
 # unit never restarts (QSEE keeps an app until a reboot)
 grep -cx 'options qcom_qseecom_compat app_allowlist=gfp9558,keymaster64 .*' vendor/modprobe.d/omamobile-fp-hotdog.conf >/dev/null ||
   { echo "not ok - qseecom allow-list"; exit 1; }
+grep -cx 'options qcom_qseecom_compat app_signed_names=gfp9558:fingerprint' vendor/modprobe.d/omamobile-fp-hotdog.conf >/dev/null ||
+  { echo "not ok - the Goodix TA's signed name (QSEE knows gfp9558 as fingerprint)"; exit 1; }
 grep -cx 'Restart=no' vendor/systemd/system/omamobile-fp-hotdog.service >/dev/null ||
   { echo "not ok - omamobile-fp-hotdog must not restart"; exit 1; }
 echo "ok - fingerprint"
@@ -341,6 +442,16 @@ grep -cx 'ENGINE_UNLOCK=1' gnss/qmi-loc.conf >/dev/null || { echo "not ok - GNSS
 grep -cE '^ExecStart=\S*/rmtfs -r ' vendor/systemd/system/omamobile-rmtfs.service >/dev/null ||
   { echo "not ok - ENGINE_UNLOCK=1 needs rmtfs -r (the lock is an EFS write)"; exit 1; }
 [[ -f $stage/usr/share/omamobile/gnss/qmi-loc.conf ]] || { echo "not ok - qmi-loc.conf not staged"; exit 1; }
+# The cameras for Waydroid: the list is staged, parses, and keeps the order
+# Android numbers them in (main first, the front camera last)
+[[ -f $stage/usr/share/omamobile/waydroid/cameras.conf ]] || { echo "not ok - Waydroid camera list not staged"; exit 1; }
+if [[ -f ../omamobile-waydroid/lib/omamobile-waydroid-camera ]]; then
+  out=$(python3 -I ../omamobile-waydroid/lib/omamobile-waydroid-camera check-conf waydroid/cameras.conf) ||
+    { echo "not ok - Waydroid camera list does not parse"; exit 1; }
+  [[ $(sed -n 's|^ */dev/video\([0-9]*\)  *\([a-z-]*\) .*|\1 \2|p' <<<"$out" | tr '\n' ' ') == "60 main 61 ultrawide 62 tele 63 front " ]] ||
+    { echo "not ok - Waydroid camera order: $out"; exit 1; }
+fi
+echo "ok - Waydroid camera list"
 python3 -c '
 import json, sys
 t = json.load(open(sys.argv[1]))

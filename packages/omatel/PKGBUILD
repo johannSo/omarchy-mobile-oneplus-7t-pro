@@ -6,7 +6,7 @@
 # (docs/TELEPHONY-APPS-PLAN.md T6/T7). It rings for calls, writes the call
 # log, stores incoming SMS and raises notifications, and serves
 # org.omamobile.Phone1 and org.omamobile.Messages1. From the omatel
-# repository (github.com/derekross/omatel, GPL-3.0-or-later), which also
+# repository (github.com/omamobile/omatel, GPL-3.0-or-later), which also
 # holds the crates the apps share; the apps have repositories of their own
 # since 0.2.0. Not in omamobile-apps' defaults yet.
 #
@@ -15,11 +15,11 @@
 # prepare() and builds offline. A developer iterating on omatel
 # cross-compiles instead (omatel's bin/cross).
 pkgname=omatel-agent
-pkgver=0.2.4
-pkgrel=3
-pkgdesc="Phone and Messages background service: rings, call log, SMS storage, notifications"
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Phone and Messages background service: rings, call log, SMS and MMS storage, notifications"
 arch=(aarch64)
-url="https://github.com/derekross/omatel"
+url="https://github.com/omamobile/omatel"
 license=('GPL-3.0-or-later' 'MIT')
 # feedbackd rings and vibrates (the sound theme's phone-incoming-call, the
 # vibration motor through the device package's udev rule): calls ring by
@@ -32,29 +32,17 @@ optdepends=('mmsd-tng: MMS and group messages'
             'omamessages: the Messages app'
             'omamobile-mmd: the modem (ModemManager API) on Omamobile phones'
             'callaudiod: call audio routing (speaker, mute), with call audio (T4)')
+# An older Messages shows an empty list on 0.3's store (schema 2)
+conflicts=('omamessages<0.3')
 makedepends=(cargo pkgconf sqlite)
 checkdepends=(dbus)
 install=omatel-agent.install
 options=('!debug' '!lto')
-# Two changes not in an omatel release yet, for the OnePlus 7T Pro
-# (device/hotdog/MODEM-PLAN.md):
-# 0001: ModemManager settles a modem's EmergencyOnly a moment after its
-#   state, so after a SIM or modem restart the agent kept "emergency-only"
-#   until the next state change (R6). The agent now also follows it.
-# 0002: MMS and group messages through mmsd-tng (omatel 0.3.0's API:
-#   SendWithAttachments, SendToConversationWithAttachments, ListParts,
-#   MmsReady). Drop both when an omatel release carries them.
-source=("omatel-$pkgver.tar.gz::https://github.com/derekross/omatel/archive/refs/tags/v$pkgver.tar.gz"
-        0001-agent-follow-EmergencyOnly-changes.patch
-        0002-MMS-and-group-messages-through-mmsd-tng.patch)
-sha256sums=('e02986f33b70e89accb67bf62c4d4e1b695b2d12acc801008db80c1bf6242670'
-            'cb3433e8392b48e3d951d6415983aee67953678b3fa76db6f7aac1cf811f9639'
-            '6389ea61b79b782df6c3ba99ada30c58e76beef900d90092ea6e94adccaaaad9')
+source=("omatel-$pkgver.tar.gz::https://github.com/omamobile/omatel/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('023fd8c446baf1171e2a353edbb8cb20793ab8c2a524e6a42decef669e9f8bf0')
 
 prepare() {
   cd "omatel-$pkgver"
-  patch -Np1 -i "$srcdir/0001-agent-follow-EmergencyOnly-changes.patch"
-  patch -Np1 -i "$srcdir/0002-MMS-and-group-messages-through-mmsd-tng.patch"
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 

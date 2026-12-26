@@ -1,0 +1,66 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Offline checks for the hexagonrpc package.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")/.."
+fails=0
+fail() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
+pass() { echo "ok: $*"; }
+
+(
+  # shellcheck disable=SC1091
+  source ./PKGBUILD
+  [[ $pkgname == hexagonrpc ]] || exit 1
+  [[ $pkgver == "$(tr -d ' \n' < version)" ]] || exit 2
+  [[ ${#source[@]} == "${#sha256sums[@]}" ]] || exit 3
+  for i in "${!sha256sums[@]}"; do
+    [[ ${sha256sums[$i]} =~ ^[0-9a-f]{64}$ ]] || exit 4
+    if [[ $i -gt 0 ]]; then
+      [[ ${sha256sums[$i]} == "$(sha256sum "${source[$i]}" | cut -d' ' -f1)" ]] || exit 5
+    fi
+  done
+  # upstream's git, pinned by a full commit id that pkgver names
+  [[ $_commit =~ ^[0-9a-f]{40}$ ]] || exit 6
+  [[ ${source[0]} == "hexagonrpc::git+https://github.com/linux-msm/hexagonrpc.git#commit=$_commit" ]] || exit 7
+  [[ $pkgver == *".g${_commit:0:7}" ]] || exit 8
+) && pass "PKGBUILD pins the commit, version, and all checksums" \
+  || fail "PKGBUILD pin check failed (exit $?)"
+
+# Every patch in the directory is a source and applied in order with no fuzz
+patches=(0001-listener-keep-serving-after-an-unsupported-method.patch
+         0002-rpcd-serve-sys-project_info.patch
+         0003-rpcd-builder-serve-sns-reg-version.patch
+         0004-rpcd-builder-serve-ssc_hw_rev.patch)
+mapfile -t present < <(find . -maxdepth 1 -name '*.patch' -printf '%f\n' | sort)
+[[ "${present[*]}" == "${patches[*]}" ]] \
+  && pass "the four patches, and no other" \
+  || fail "patch files differ from the list: ${present[*]}"
+applied=$(sed -n '/^prepare()/,/^}/p' PKGBUILD | grep -o '0[0-9]\{3\}-[^ ]*\.patch' | tr '\n' ' ')
+nofuzz=$(sed -n '/^prepare()/,/^}/p' PKGBUILD | grep -c 'patch -Np1 -F0 -i ' || true)
+[[ $applied == "${patches[*]} " && $nofuzz == 4 ]] \
+  && pass "prepare() applies 0001-0004 in order with -F0" \
+  || fail "prepare() must apply 0001-0004 in order with -F0 (got: $applied)"
+
+grep -c 'sns_reg_version' 0003-rpcd-builder-serve-sns-reg-version.patch >/dev/null \
+  && grep -c 'hfs_map_or_empty("sns_reg_version"' 0003-rpcd-builder-serve-sns-reg-version.patch >/dev/null \
+  && grep -c 'hfs_map_or_empty("parsed_file_list.csv"' 0003-rpcd-builder-serve-sns-reg-version.patch >/dev/null \
+  && pass "0003 serves sns_reg_version and parsed_file_list.csv, empty when missing" \
+  || fail "0003 must map sns_reg_version and parsed_file_list.csv with hfs_map_or_empty()"
+
+grep -c 'hfs_map_or_empty("ssc_hw_rev"' 0004-rpcd-builder-serve-ssc_hw_rev.patch >/dev/null \
+  && grep -c '"ssc_core"' 0004-rpcd-builder-serve-ssc_hw_rev.patch >/dev/null \
+  && pass "0004 serves /sys/class/sensors/ssc_core/ssc_hw_rev, empty when missing" \
+  || fail "0004 must map ssc_hw_rev under sys/class/sensors/ssc_core with hfs_map_or_empty()"
+
+grep -c 'hfs_map_or_empty("project_info"' 0002-rpcd-serve-sys-project_info.patch >/dev/null \
+  && pass "0002 serves /sys/project_info" || fail "0002 must map project_info"
+
+grep -c '^u fastrpc ' hexagonrpc.sysusers >/dev/null && pass "sysusers defines fastrpc user" \
+  || fail "hexagonrpc.sysusers missing u fastrpc entry"
+
+grep -c 'KERNEL=="fastrpc-\*"' 60-hexagonrpc.rules >/dev/null && grep -c 'GROUP="fastrpc"' 60-hexagonrpc.rules >/dev/null \
+  && pass "udev rule grants fastrpc access to /dev/fastrpc-*" \
+  || fail "60-hexagonrpc.rules missing fastrpc permission rule"
+
+((fails)) && { echo "$fails test(s) failed" >&2; exit 1; }
+echo "hexagonrpc: all tests passed"

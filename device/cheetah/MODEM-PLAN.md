@@ -58,8 +58,9 @@ the survey this follows.
 **Hard rule:** the modem's NV and firmware partitions (`efs`,
 `efs_backup`, `modem_userdata`, `persist`, `modem_a`, `modem_b`) are never
 written from Linux. `cbd` and `rfsd` will only ever see RAM copies made from
-verified images (M3). Nothing in M0-M2 touches them; M0 adds a udev rule
-that makes the first five read-only at the block layer. **From
+verified images (M3). Nothing in M0-M2 touches them; the initramfs storage
+guard keeps all six read-only (`ro=1`) at the block layer from boot, and
+M0.5's udev rule reinforces `ro=1` across all six. **From
 `omamobile-modem` 0.1.15 the modem's own NV writes may persist, only in
 the per-phone overlay on userdata, only for the files on its allow-list
 (`efs/nv_normal.bin` and its checksum), never for identity or calibration
@@ -373,18 +374,18 @@ Expected:
 
 Record `PUD` for gpa8-3 (`cp2ap_wake_up`): keep whatever ABL set.
 
-**M0.5, protection (no hardware access: block-layer flag only, undone by
-reboot or `blockdev --setrw`):**
+**M0.5, protection (no hardware access: reinforces the initramfs storage guard's
+`ro=1` flag; remove the rule file to undo, never clear `ro=1`, AGENTS.md section 1):**
 
 ```sh
 tools/phone-ssh 'cat > /etc/udev/rules.d/60-omamobile-modem-nv-ro.rules' <<'EOF'
 # Omamobile: the modem's NV and firmware partitions are never written from Linux
-SUBSYSTEM=="block", ENV{ID_PART_ENTRY_NAME}=="efs|efs_backup|modem_userdata|modem_a|modem_b", RUN+="/usr/bin/blockdev --setro $devnode"
+SUBSYSTEM=="block", ENV{ID_PART_ENTRY_NAME}=="efs|efs_backup|modem_userdata|persist|modem_a|modem_b", RUN+="/usr/bin/blockdev --setro $devnode"
 EOF
 tools/phone-ssh 'udevadm control --reload; udevadm trigger -s block -c change;
-  for p in efs efs_backup modem_userdata modem_a modem_b; do
+  for p in efs efs_backup modem_userdata persist modem_a modem_b; do
     d=$(grep -lx "PARTNAME=$p" /sys/class/block/*/uevent | head -1 | cut -d/ -f5); echo $p $(blockdev --getro /dev/$d); done'
-#   pass: all 1. (persist stays writable for the fingerprint work's own plan; nothing here writes it.)
+#   pass: all six read 1 (persist stays read-only at the block layer too; the fingerprint stack reads it with debugfs without mounting or writing it, #490)
 ```
 
 **M0 result (2026-10-12, 7.3.0-rc6-omamobile-push1-00283-gafa4d777403d).**
@@ -801,9 +802,11 @@ options in `G/devices/google/pantah/pantah_defconfig:2-11`):**
   that change (22 files, 7.9 MB); re-run it for M3.4.
   `ro.vendor.cbd.modem_type=s5100sit` comes from the vendor `build.prop`.
 - `profiles/modem.conf` for `omamobile-vendor-chroot`, with
-  `modem/props.conf`. At start it checks that the five NV/firmware
-  partitions read `ro=1` and none of the six is mounted, reads `modem_a`,
-  `efs`, `efs_backup`, `modem_userdata` and `persist` **into a tmpfs**,
+  `modem/props.conf`. At start `profile_check` checks `ro=1` on the five
+  NV/firmware partitions (the package's check and udev rule list five; the
+  initramfs storage guard keeps all six, `persist` included, `ro=1` at
+  boot) and none of the six mounted, reads `modem_a`, `efs`, `efs_backup`,
+  `modem_userdata` and `persist` **into a tmpfs**,
   compares each copy with `/etc/omamobile/modem-nv.sha256` (the human
   copies the matching lines from the off-repo backup's `SHA256SUMS`; the
   phone keeps them, the repo never does) and stops on any mismatch. The
@@ -1133,8 +1136,9 @@ tools/phone-ssh 'for p in efs efs_backup modem_userdata persist modem_a modem_b;
   echo "$(sha256sum < /dev/$d | cut -d" " -f1)  $p.img ro=$(cat /sys/class/block/$d/ro) mounted=$(grep -c "^/dev/$d " /proc/mounts)"; done' > logs/m3.4-before.sha256
 grep -E ' (efs|efs_backup|modem_userdata|persist|modem_a|modem_b)\.img$' <newest backup>/SHA256SUMS | sort -k2 |
   diff - <(sed 's/ ro=.*//' logs/m3.4-before.sha256 | sort -k2); grep -c 'ro=1 mounted=0' logs/m3.4-before.sha256
-#   expect/pass: no diff; 5 (persist is the writable one; the profile only reads it); every mounted=0
-#   stop: any mismatch: a stock boot changed NV. Take a fresh read-only backup first (AGENTS), then redo 5. above
+#   expect/pass: no diff; 6 (all six, including persist, read ro=1 mounted=0 under the storage guard)
+#   stop: any checksum mismatch (a stock boot changed NV: take a fresh read-only backup first, AGENTS.md section 1,
+#     then redo 5. above) or count != 6 (a partition is writable or mounted)
 #   rollback: nothing changed
 
 # M3.4.1 install, enable nothing (writes /usr/lib, /etc; asks the human; risk: none)
@@ -1149,16 +1153,17 @@ tools/phone-ssh 'cmp /etc/udev/rules.d/60-omamobile-modem-nv-ro.rules /usr/lib/u
 tools/phone-ssh 'pacman -Q omamobile-modem; systemctl is-enabled omamobile-modem; cat /usr/lib/omamobile-vendor/modem/SOURCE;
   wc -l < /etc/omamobile/modem-nv.sha256; ls -l /etc/modprobe.d/'
 #   expect/pass: omamobile-modem 0.1.1; "disabled"; the CP2A source line; 5; no omamobile-*.conf
-#   bring-up copies in /etc/modprobe.d (cmp may differ only in comments: the package's rule wins)
+#   bring-up copies in /etc/modprobe.d (cmp will differ because the package's udev rule currently lists
+#   five partitions while M0.5 lists six; the initramfs storage guard keeps all six, persist included, ro=1 at boot)
 #   stop: the package's check fails; rollback: pacman -R omamobile-modem
 
 # M3.4.2 boot with the CPIF overlay (as M3.3-B.1; asks the human: reboots; risk: low)
 ov gnss-pmic-test gnss-test aoc-boot-test modem-cpif-test && bin/omamobile push
 tools/phone-ssh 'uname -r; lsmod | grep -cE "^(cpif|shm_ipc|pcie_gs201_cp) "; dmesg | grep -c ufshcd_err_handler;
-  for p in efs efs_backup modem_userdata modem_a modem_b; do
-    d=$(grep -lx "PARTNAME=$p" /sys/class/block/*/uevent | head -1 | cut -d/ -f5); printf "%s ro=%s\n" $p $(cat /sys/class/block/$d/ro); done'
-#   expect/pass: the int release; 0 modules; err_handler 0; all five ro=1 (now from the package's rule)
-#   stop: a module loaded (the blacklist failed) or ro=0; rollback: images without modem-cpif-test
+  for p in efs efs_backup modem_userdata persist modem_a modem_b; do
+    d=$(grep -lx "PARTNAME=$p" /sys/class/block/*/uevent | head -1 | cut -d/ -f5); printf "%s ro=%s mounted=%s\n" $p $(cat /sys/class/block/$d/ro) $(grep -c "^/dev/$d " /proc/mounts); done'
+#   expect/pass: the int release; 0 modules; err_handler 0; all six ro=1 mounted=0 (initramfs storage guard; the package's udev rule also sets the other five)
+#   stop: a module loaded (the blacklist failed), any ro=0, or any mounted!=0; rollback: images without modem-cpif-test
 
 # second terminal, until the end of M4:
 tools/phone-ssh dmesg -w | tee logs/m3.4-kmsg.log
@@ -2009,9 +2014,13 @@ CP passed INIT_END (it changed its endpoint after it, M4.1e) but never
 sends a message, never drops its wakeup line and never takes a frame. The
 AP can't see inside the CP; the next steps ask the CP directly:
 - the doorbell register itself, read back once (CPIF reads it after
-  every doorbell and throws the value away): a value still holding our
-  last doorbell (0x10000) means the CP's firmware never serviced the
-  interrupt; 0 means it did, and the frames are ignored above that;
+  every doorbell and throws the value away, so no safe userspace path
+  reads BAR0; M4.1g-1 read it once on 2026-10-13 before the CP idled,
+  and that BAR0 read is now retired because it hung the SoC in M4.1h,
+  section 4; use M4.1g-1's safe non-BAR reads and M4.1g-2 below
+  instead): a value still holding our last doorbell (0x10000) meant the
+  CP's firmware never serviced the interrupt, while 0 meant it did and
+  the frames were ignored above that;
 - a forced CP crash (`IOCTL_TRIGGER_CP_CRASH`): on the S5300 that goes
   out on the AP2CP_DUMP_NOTI line, not the doorbell. A CRASH_ACK back (an
   MSI, "CP_CRASH_ACK") proves the firmware alive with working MSIs, which
@@ -2019,31 +2028,19 @@ AP can't see inside the CP; the next steps ask the CP directly:
   firmware hangs as a whole after INIT_END.
 
 ```sh
-# M4.1g-1 read-only, on the modem ONLINE now (risk: was "low"; it is NOT: see the warning below; one 32-bit
-# read of the modem's doorbell register, the access CPIF already makes after every doorbell, and config/log reads)
-# !!! DO NOT RUN THIS AGAIN as written. A read of the modem's BAR space while CPIF has the link powered
-# !!! down (idle cycling, from M4.1h on) hangs the SoC hard: M4.1h, 2026-10-13, watchdog reset after ~2 min,
-# !!! no pstore (section 4). It ran safely here only because this CP never idled. Any BAR access from
-# !!! userspace needs, in the same shell and immediately before it: pcie_powered_on:1 in legacy_queues AND
-# !!! "link 1" in the host's debugfs status; even then CPIF can power the link down in between, so prefer
-# !!! CPIF's own paths (its doorbell read-back runs under its own locks) and config space (lspci/setpci
-# !!! go through the host's guarded config accessors and are safe with the link down).
+# M4.1g-1 read-only diagnostics on the modem ONLINE now (safe non-BAR reads only; risk: none)
+# !!! USERSPACE BAR0 DOORBELL READ RETIRED (AGENTS.md section 4, section 4 below).
+# !!! Never mmap /sys/bus/pci/.../resource* or devmem the modem's BAR space (0x40000000-0x405fffff)
+# !!! from userspace: a read while CPIF has the link powered down (idle cycling, from M4.1h on) hangs
+# !!! the SoC hard (watchdog reset after ~2 min, no pstore; M4.1h, 2026-10-13). A prior check of
+# !!! pcie_powered_on:1 and "link 1" cannot close the race with CPIF idle power-down. Use CPIF's own
+# !!! read paths and guarded PCI config space (lspci/setpci) only.
 tools/phone-ssh 'dmesg | grep -nE "link down|PHY isolated|no L2 idle|link up|secure ATU" | tail -8;
-  C=/sys/devices/platform/cpif; grep -q "pcie_powered_on:1" $C/legacy_queues &&
-  grep -q "link 1" /sys/kernel/debug/gs201-pcie-cp/status || { echo "link down: no BAR access"; exit 1; };
-  python3 -c "import mmap, os, ctypes
-fd = os.open(\"/sys/bus/pci/devices/0001:01:00.0/resource0\", os.O_RDWR | os.O_SYNC)
-m = mmap.mmap(fd, 0x61000, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
-r = ctypes.c_uint32.from_buffer(m, 0x60000)
-print(\"doorbell reads %#010x\" % r.value)
-del r; m.close(); os.close(fd)";
   lspci -vvv -s 0001:01:00.0 | grep -E "Status:|Masking|Pending|DevSta|UESta"; lspci -vvv -s 0001:00:00.0 | grep -E "Secondary status|UESta|DevSta";
   C=/sys/devices/platform/cpif; cat $C/legacy_queues; cat /sys/kernel/debug/gs201-pcie-cp/status | grep -E "state|link Gen|faults"' | tee logs/m4.1g-1.txt
 #   record: the link lines (the one "PHY isolated" should be the ROM link's end at the boot, before the Gen3
-#   link up; anything after ONLINE is new); the doorbell value; MSI Pending (a set bit 0/1 = an MSI the CP
-#   raised that never got out); the error bits
-#   note: the mapping is writable only because ctypes needs that for a 32-bit load; the script only reads.
-#   Never use devmem for this (AGENTS: a second argument writes)
+#   link up; anything after ONLINE is new); MSI Pending (a set bit 0/1 = an MSI the CP raised that never got
+#   out); the error bits; legacy_queues and host link status
 #   stop: an Oops, a CP crash; rollback: none
 
 # M4.1g-2 the forced CP crash (asks the human; do it last on this boot, right before the planned reboot;
@@ -2134,7 +2131,8 @@ tools/phone-ssh 'journalctl -u omamobile-modem --no-pager | grep -E "\[cbd\]" | 
 #   cp2ap_wakeup interrupts, link power-downs); UFS check as before
 # 4. the probe, no SIM, and the after-state (M4.1f step 4); 5. AT on the RAW buffer
 #   pass: a "SIT GET_SIM_STATUS: error=<n> length=<n>" line; FMT tx tail == head
-#   fail: TimeoutError again: read the doorbell register (M4.1g-1) and stop; the AoC window is next
+#   fail: TimeoutError again: collect safe non-BAR diagnostics (M4.1g-1: legacy_queues, gs201-pcie-cp/status,
+#     dmesg, lspci; never mmap resource* or devmem BAR0, section 4) and stop; the AoC window is next
 # UFS after every step: unchanged except a pass at a link power change (record each)
 ```
 
@@ -2582,7 +2580,8 @@ tools/phone-ssh 'uname -r; grep -oE "androidboot.slot_suffix=_[ab]" /proc/cmdlin
 #     take a fresh read-only backup before S4 (AGENTS.md section 1)
 
 # S4 M3.5 before (read-only; risk: none): the six partitions against the newest backup, as M3.4.0
-#   into logs/sim-m3.5-before.sha256. pass: no diff, 5x "ro=1 mounted=0". stop: any diff (AGENTS)
+#   into logs/sim-m3.5-before.sha256. pass: no diff, 6x "ro=1 mounted=0".
+#   stop: any diff or any partition not "ro=1 mounted=0" (AGENTS.md section 1)
 
 # S5 log streams, then the modem to ONLINE (announce: the modem powers on and stays on; risk: medium)
 tools/phone-ssh dmesg -w | tee logs/sim-kmsg.log                       # terminal 2, before anything else
@@ -3572,7 +3571,7 @@ and runs warm. This section is the way to lift that, staged.
 
 | What | Where | For | Note |
 |---|---|---|---|
-| K1: noirq sleep ops in the link driver ([linux-omamobile#232](https://github.com/derekross/linux-omamobile/pull/232), with K1b and K1c) | `drivers/pci/controller/dwc/pcie-gs201-cp.c` (none today, driver struct :1975-1985) | M6.2 | `suspend_noirq`: refuse with -EBUSY and a log line if the link is up or the PHY isn't isolated (PMU 0x3ec0, through the SMC regmap); otherwise nothing. `resume_noirq`: a log line. Stock's RC only isolates a down link there (`pcie-exynos-rc.c` :5823-5935), which ours already does at every `link_down`. Without it the PCI core may put the root port in D3hot on a live link: our endpoint driver has no PM ops (inferred from `pci-driver.c` :917-950). K1b and K1c, found in M6.2 and M6.3 (7.4): the root port is `PCI_DEV_FLAGS_NO_D3` and the modem's `d3cold_delay` 0, or a sleep with the link down leaves the modem disconnected |
+| K1: noirq sleep ops in the link driver ([linux-omamobile#232](https://github.com/omamobile/linux-omamobile/pull/232), with K1b and K1c) | `drivers/pci/controller/dwc/pcie-gs201-cp.c` (none today, driver struct :1975-1985) | M6.2 | `suspend_noirq`: refuse with -EBUSY and a log line if the link is up or the PHY isn't isolated (PMU 0x3ec0, through the SMC regmap); otherwise nothing. `resume_noirq`: a log line. Stock's RC only isolates a down link there (`pcie-exynos-rc.c` :5823-5935), which ours already does at every `link_down`. Without it the PCI core may put the root port in D3hot on a live link: our endpoint driver has no PM ops (inferred from `pci-driver.c` :917-950). K1b and K1c, found in M6.2 and M6.3 (7.4): the root port is `PCI_DEV_FLAGS_NO_D3` and the modem's `d3cold_delay` 0, or a sleep with the link down leaves the modem disconnected |
 | K2: power-down pin states for the AP2CP outputs | the cpif overlay (`modem-cpif-test.dtso`) | only if needed | stock: gph0-2/3, gph1-1/2/3/6 with `pin-con-pdn` 3 (keep the level), no pull. Needed only if HSI1's pads lose their state in s2idle: check first (M6.0) |
 | U1: a conditional inhibitor | `omamobile-modem-inhibit.service` | M6.2 | Skipped only when `omamobile-modem-sleep-policy` says yes (its `ExecCondition=`; the start script asks the same policy, 7.5): from `omamobile-modem` 0.1.26 the device's `/usr/lib/omamobile-modem/suspend-verified` (device-cheetah only; before, the runbook's `/etc/omamobile/modem-suspend-enable` beside `/usr/lib/omamobile-modem/suspend-runbook`, which still counts), no owner's `/etc/omamobile/modem-suspend-disable`, and a kernel with #232's early refusal. On the 9a or the 6 Pro the owner's file alone changes nothing. Calls keep `omamobile-call-watch`'s inhibitor |
 | U2: the screen state told before a sleep | `omamobile-modem-sit`'s systemd-sleep hook | M6.4 | found in M6.3 (7.4): `systemctl suspend` with the panel lit froze before sitd's 2 s backlight check told the modem "off". With `follow_screen = yes`, the hook asks sitd for "off" with a 10 s hold before every sleep; after the wake sitd's own check restores "on" if the panel is lit. A call refuses it, and the sleep goes ahead either way |
@@ -3780,7 +3779,7 @@ NV files 3 of 3), and the package versions didn't matter (0.1.18 and
   12 boots on `…-g80f9610feb26` on 2026-11-11).
 - Fix: sitd sets the mode only right after radio on, still before
   registration. It is its own pull request,
-  [#701](https://github.com/derekross/omamobile/pull/701) (`[network]
+  [#701](https://github.com/omamobile/omamobile/pull/701) (`[network]
   nr_after_radio_on`, off by default), since the reference 7 Pro, on the
   same `kernel-2026.11.08`, gets the refusal and registers with today's
   order. With it on, this phone registered on `…-ga353a0190151` with EAS

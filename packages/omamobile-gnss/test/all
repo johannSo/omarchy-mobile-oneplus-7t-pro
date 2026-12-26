@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Static checks for omamobile-gnss: syntax, the staged layout, the units, and
+# Checks for omamobile-gnss: syntax, the NMEA bridge, the staged layout, the units, and
 # that the prebuilt bionic libraries are the aarch64 ELF files they claim to be.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -10,6 +10,9 @@ for f in bin/omamobile-gnss lib/omamobile-vendor-chroot lib/omamobile-gnss-start
   bash -n "$f" || fail "syntax: $f"
 done
 python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' lib/omamobile-gnss-nmea || fail "python: omamobile-gnss-nmea"
+python3 test/nmea.py || fail "the bridge and its clients (test/nmea.py)"
+echo "ok - the bridge notices that its last client left, also when the engine is silent"
+bash test/hosts.sh || fail "vendor chroot host lookups"
 bash test/install-hook.sh || fail "the upgrade hook and the Location switch"
 bash test/qmi-loc.sh || fail "the Qualcomm QMI LOC path"
 # The Pixel 9a's path: gnss-slsi from the start script, its FIFO in the bridge and the units.
@@ -76,6 +79,12 @@ run_start "$tmp/dt" "$tmp/unix" --retry
 if TEST_STUB_FAIL=1 run_start "$tmp/dt" "$tmp/unix" --stop; then fail "failed profile stop succeeded"; fi
 TEST_SERVICE_RESULT=exit-code run_start "$tmp/dt" "$tmp/unix" --stopped
 [[ -e "$tmp/var/lib/omamobile/gnss-bringup-started" ]] || fail "a failed profile stop cleared the marker"
+# The 10a takes the same branch (its GNSS is the S5400's Kepler core too)
+mkdir -p "$tmp/dt10"; printf 'google,zumapro-stallion\0google,zumapro\0' > "$tmp/dt10/compatible"
+rm -f "$tmp/var/lib/omamobile/gnss-bringup-started" "$tmp/run/omamobile-gnss/session"; : > "$tmp/log"
+run_start "$tmp/dt10" "$tmp/unix"
+grep -c 'chroot gnss-slsi start' "$tmp/log" >/dev/null || fail "10a branch: gnss-slsi start ran"
+run_start "$tmp/dt10" "$tmp/unix" --stop; run_start "$tmp/dt10" "$tmp/unix" --stopped
 # --retry by hand on the 9a (no invocation ID) only clears the marker; the
 # next location request starts GNSS in its unit, so nothing starts here.
 : > "$tmp/log"

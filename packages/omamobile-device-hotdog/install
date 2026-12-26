@@ -2,14 +2,12 @@
 # SPDX-License-Identifier: MIT
 # Stage omamobile-device-hotdog into DESTDIR. Never activates anything by
 # itself: the units are enabled by vendor wants links.
-#   ./install DESTDIR [BUILDDIR]   (BUILDDIR holds rmtfs and tqftpserv)
+#   ./install DESTDIR
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-destination=${1:?Usage: ./install DESTDIR [BUILDDIR]}
-build=${2:-build}
+destination=${1:?Usage: ./install DESTDIR}
 [[ $destination == /* && $destination != "/" ]] || { echo "Use an absolute staging directory" >&2; exit 1; }
 for file in bin/*; do install -Dm755 "$file" "$destination/usr/bin/${file##*/}"; done
-for tool in rmtfs tqftpserv; do install -Dm755 "$build/$tool" "$destination/usr/lib/omamobile/hotdog/$tool"; done
 for file in libexec/*; do install -Dm755 "$file" "$destination/usr/lib/omamobile/hotdog/${file##*/}"; done
 while IFS= read -r -d '' file; do
   install -Dm644 "$file" "$destination/usr/lib/${file#vendor/}"
@@ -31,9 +29,10 @@ install -d "$destination/etc/systemd/system"
 # it runs before sysinit.target, so it held sshd and omamobile-firstboot
 # (H3, 2026-11-04). omamobile-firstboot sets all of that from firstboot.conf.
 ln -sfn /dev/null "$destination/etc/systemd/system/systemd-firstboot.service"
-# The microphones' capture format (the ADSP's S24 capture is misaligned)
-install -Dm644 wireplumber/51-omamobile-hotdog-mic.conf \
-  "$destination/usr/share/wireplumber/wireplumber.conf.d/51-omamobile-hotdog-mic.conf"
+# The sound card's playback and capture format, S16LE (the ADSP reads S24_LE
+# misaligned both ways: MIC-PLAN M7)
+install -Dm644 wireplumber/51-omamobile-hotdog-audio.conf \
+  "$destination/usr/share/wireplumber/wireplumber.conf.d/51-omamobile-hotdog-audio.conf"
 # The cameras' software ISP runs on the CPU (CAMERA-PLAN C8)
 install -Dm644 libcamera/configuration.yaml "$destination/usr/share/libcamera/configuration.yaml"
 install -Dm644 etc/omamobile-mirrorlist "$destination/etc/pacman.d/omamobile-mirrorlist"

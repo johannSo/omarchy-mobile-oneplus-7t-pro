@@ -9,7 +9,7 @@ each part is described in the plan it came from under
 | Part | Installed as | What it does |
 | --- | --- | --- |
 | `vendor/udev/rules.d/10-omamobile-storage.rules` | `/usr/lib/udev/rules.d/` | Keeps every partition but `userdata` read-only, by the kernel's `PARTNAME` (the initramfs removes `/dev/sda`, so udev reads no partition table), and names the radio's `oem_stanvbk`/`oem_dycnvbk` for rmtfs |
-| `omamobile-rmtfs.service`, `omamobile-tqftpserv.service` | system units | The modem's file services, built from linux-msm's rmtfs and tqftpserv. rmtfs runs read-only (`-r`): the modem's NV writes stay in RAM, and its stop never stops the modem (MODEM-PLAN R9) |
+| `omamobile-rmtfs.service`, `omamobile-tqftpserv.service` | system units | The modem's file services, from the shared `rmtfs` and `tqftpserv` packages with the 7T Pro's own units and flags (`rmtfs -r -P -s`); each conflicts with the shared package's unit of the same service. tqftpserv must be 1.3 or later (1.2 let `/readwrite//x` reach `/x`), and its unit leaves only `/var/lib/tqftpserv` writable (`ProtectSystem=strict`, `NoNewPrivileges=yes`). rmtfs runs read-only (`-r`): the modem's NV writes stay in RAM, and its stop never stops the modem (MODEM-PLAN R9) |
 | `ModemManager.service.d/omamobile-hotdog.conf`, wants link | system | ModemManager (qcom-soc over QRTR) after rmtfs and tqftpserv |
 | `libexec/omamobile-hotdog-sim-select`, `omamobile-hotdog-sim-select.service` | system | Activates the first USIM's provisioning session, which this dual-SIM modem leaves "detected" (MODEM-PLAN R4) |
 | `libexec/omamobile-hotdog-call-audio`, `omamobile-hotdog-call-audio.service` | user | Call audio on the ADSP's voice path, behind callaudiod's D-Bus interface, which omatel uses (MODEM-PLAN V1-V4) |
@@ -22,9 +22,10 @@ each part is described in the plan it came from under
 | `libcamera/configuration.yaml`, `70-omamobile-dma-heap.rules` | `/usr/share/libcamera/`, udev | The cameras' software ISP settings and DMA heap access (CAMERA-PLAN C8) |
 | `waydroid/cameras.conf` | `/usr/share/omamobile/waydroid/` | The four cameras for Android in Waydroid, read by `omamobile-waydroid-camera` after `omamobile-waydroid camera on` (WAYDROID-CAMERA-PLAN) |
 | `libexec/omamobile-hotdog-sensors-*`, `omamobile-hotdog-sensors.service`, `81-omamobile-hotdog-sensors.rules` | system | hexagonrpcd for the SLPI's Sensor Core, on a read-only root built from the phone's own partitions, started when the SLPI's FastRPC node appears (SENSORS-PLAN) |
+| `libexec/omamobile-hotdog-sar`, `omamobile-hotdog-sar.service` | system | The SAR sensor (Semtech SX9324 through the Sensor Core, data type `sars`) as `near`/`far` in `/run/omamobile/sar/`: one QMI subscription with non-wakeup delivery, kept across SLPI restarts. It only reports by default: the radio backoff is the owner's choice, since stock sends nothing and it costs signal most of the time the phone is held. With `OMAMOBILE_SAR_BACKOFF=yes` in `/etc/omamobile/sar.conf`, the modem gets QMI SAR RF state 8 while near (2-3 dB off LTE bands 3 and 7) and Wi-Fi a 14 dBm nl80211 SAR limit (5 dB at 5 GHz, measured); the same file changes both (SENSORS-PLAN §6) |
 | `lib/omamobile-fp-hotdog-chroot`, `omamobile-fp-hotdog.service`, `fprintd.service.d`, `modprobe.d/omamobile-fp-hotdog.conf`, `etc/pam.d/omarchy-lock-fingerprint` | system | The optical fingerprint sensor through the stock trusted app (FINGERPRINT-PLAN); the bionic programs come from `device/hotdog/fingerprint/` (`prebuilt/`, gitignored), and the owner's own files are never packaged. RPMB is off as packaged: the owner's `omamobile-fp-hotdog-chroot rpmb allow` turns the module option and the consent file on together, from the next boot (FINGERPRINT-PLAN F7) |
 | `bin/omamobile-hotdog-bt-addr`, its unit | system | A stable, locally administered Bluetooth address derived from the SoC serial, which it never exposes |
-| `ucm2/`, `wireplumber/51-omamobile-hotdog-mic.conf` | ALSA, WirePlumber | The speakers' and microphones' UCM profile, and the microphones' capture format (MIC-PLAN) |
+| `ucm2/`, `wireplumber/51-omamobile-hotdog-audio.conf` | ALSA, WirePlumber | The speakers' and microphones' UCM profile, and the sound card's sample format (S16LE: the ADSP misreads 24-bit samples) |
 | `NetworkManager/conf.d/10-omamobile-usb.conf`, `network/20-usb-gadget.network` | | USB networking to the laptop (172.16.42.1) |
 | `logind.conf.d`, `system.conf.d/10-omamobile-reboot-watchdog.conf` | | The power key, and the reboot watchdog |
 | `vendor/omamobile/shell-env.d/50-hotdog-gpu.conf` | `/usr/lib/omamobile/shell-env.d/` | `FD_MESA_DEBUG=sysmem` for the shell process alone: through GMEM the Adreno 640 faulted and Qt lost the shell's GL context, which froze the home screen and bar. Read by `omamobile-omarchy` 0.1.50's launcher patch 0034 (its own pull request); without it the file does nothing |
@@ -55,7 +56,7 @@ Nothing in the package fails the boot for want of one.
 | s6sy761's ear detection | fork `07-touch` | the shell's screen off at the ear (`call-proximity`) |
 | WCN399x board ID, ath10k fixes | fork `08-bluetooth`, `09-wifi` | Bluetooth (`omamobile-hotdog-bt-addr`) and Wi-Fi |
 | OnePlus project info (the RF test cable state the modem reads from SMEM) | fork `12-modem` | nothing is inert, but without it the modem assumes cables in its RF test connectors (MODEM-PLAN) |
-| The SLPI and a fastrpc fix | fork `13-sensors` | `omamobile-hotdog-sensors` and its udev rule |
+| The SLPI and a fastrpc fix | fork `13-sensors` | `omamobile-hotdog-sensors` and its udev rule, and `omamobile-hotdog-sar` |
 | SM8150 CAMSS, the sensor and lens drivers (`sony-fwtable` for the IMX481 and IMX586) | fork `14-camss`, `15-camera` | the cameras (`libcamera/configuration.yaml`, the DMA heap rule) and the pop-up camera's motor (`omamobile-hotdog-popup`) |
 | The PM8150B charger | fork `16-power` | charging |
 | The SM8150 sound card, TFA9872, WCD9340 | fork `17-audio` | the speakers' and microphones' UCM profile and WirePlumber file |
@@ -66,6 +67,6 @@ The kernel pull requests open one at a time, each once the one before has
 landed ([linux-omamobile#282](https://github.com/derekross/linux-omamobile/pull/282)
 lists the order).
 
-`build` compiles rmtfs and tqftpserv; `test/all` checks that the scripts
-parse, every wants link has its unit, the modem services never run
-read-write, and the staged install.
+Nothing is compiled here: rmtfs and tqftpserv come from their shared
+packages. `test/all` checks that the scripts parse, every wants link has
+its unit, the modem services never run read-write, and the staged install.

@@ -345,7 +345,7 @@ def real_package(t):
         ok(rc == 0, "real4.5: the series applies to a second root (%s)" % out.strip().splitlines()[-1])
         show_logo(t, root45, centred=True)
         about_layout(t, root45, tools=os.path.join(root45, "usr/bin"))
-        # logind's LockedHint follows the lock (0038, 4.5 family only)
+        # logind's LockedHint follows the lock (0051, 4.5 family only)
         lock_hint(root45)
         # The number pad ticks, a wrong PIN buzzes (0039)
         lock_haptics(root45)
@@ -605,6 +605,14 @@ SUPPLIES = {
     "phone-controller-charging": [("hid-0005:054C:0CE6.0003-battery", "Battery", "1", "40", "Charging", "", "Device"),
                                   ("max170xx_battery", "Battery", "1", "64", "Discharging", "", ""),
                                   ("usb", "USB", "", "", "Not charging", "0", "")],
+    # husky on a kernel with TCPM and no charger driver, on the cable: the port's
+    # tcpm-source-psy is online, nothing charges, the battery drains
+    "tcpm-no-charger": [("max170xx_battery", "Battery", "1", "64", "Discharging", ""),
+                        ("tcpm-source-psy-2-0025", "USB", "", "", "", "1")],
+    # cheetah with the charger driver: the charger online beside the port's supply
+    "tcpm-with-charger": [("max170xx_battery", "Battery", "1", "64", "Discharging", ""),
+                          ("max77759-charger", "USB", "", "", "Charging", "1"),
+                          ("tcpm-source-psy-0-0025", "USB", "", "", "", "1")],
     # a desktop with only a controller: a present Device-scope battery is no battery
     "desktop-controller": [("ps-controller-battery-02:00:00:00:00:01", "Battery", "1", "100", "Full", "", "Device")],
 }
@@ -617,6 +625,7 @@ WANT = {
     "charger-offline": (True, 53, False, False),
     "phone-with-controller": (True, 64, False, False), "phone-controller-charging": (True, 64, False, False),
     "desktop-controller": (False, -1, False, False),
+    "tcpm-no-charger": (True, 64, False, False), "tcpm-with-charger": (True, 64, True, False),
 }
 
 
@@ -671,11 +680,13 @@ def lock_battery(t, root):
         # skipped in bash, before its capacity is read: no line for it.
         lines = [l for l in out.stdout.split("\n") if l]
         peripherals = [s for s in supplies if len(s) > 6 and s[6] == "Device"]
-        skipped = len(lines) == len(supplies) - len(peripherals) and not any(p[3] in l.split("\t") for p in peripherals for l in lines)
+        # TCPM's port supply is skipped in bash too: it is not a charger.
+        tcpm = [s for s in supplies if s[0].startswith("tcpm-source-psy-")]
+        skipped = len(lines) == len(supplies) - len(peripherals) - len(tcpm) and not any(p[3] in l.split("\t") for p in peripherals for l in lines)
         if out.stderr or not got or got[:4] != want or (want[0] and not got[4]) or (not want[0] and got[4]) or not skipped:
             bad.append((name, got, lines if not skipped else "", out.stderr.strip()[:80]))
     ok(not bad, "real omarchy: the lock's battery reads the supplies as omamobile-update does, a charger online is "
-       "charging, a peripheral's Device-scope battery is skipped unread, no battery is nothing (0026)%s"
+       "charging, TCPM's port supply is not a charger, a peripheral's Device-scope battery is skipped unread, no battery is nothing (0026)%s"
        % (" " + repr(bad) if bad else ""))
     # A sysfs read that never returns (a FIFO nobody writes): the lock's argv
     # ends it through timeout(1), non-zero, and the output so far parses to
@@ -696,32 +707,41 @@ def lock_battery(t, root):
 
 
 def lock_hint(root):
-    """Patch 0038: logind's LockedHint follows the lock. Static checks: the
-    hint is sent from currentlyLocked() at lock, unlock, start and any change
-    of the locked property, as SetLockedHint on the session "auto", and a
-    failed call isn't retried in a loop."""
+    """Patch 0051: logind's LockedHint follows the lock. Static checks: the
+    hint is sent from currentlyLocked() at lock, unlock and any change of the
+    locked property, as SetLockedHint on the session "auto", and a failed
+    call isn't retried in a loop. After a shell start it waits for the
+    stranded-lock check: a shell that crashed on a locked phone comes back
+    without its lock and must not say "unlocked"."""
     service = read(root, "usr/share/omarchy/shell/plugins/lock/Service.qml")
     sync = service.split("  function syncLockedHint() {", 1)
     body = sync[1].split("\n  }", 1)[0] if len(sync) == 2 else ""
     ok("var want = currentlyLocked()" in body and '"SetLockedHint", "b", want ? "true" : "false"' in body
        and '"/org/freedesktop/login1/session/auto"' in body and "if (lockedHintProc.running) return" in body,
-       "real omarchy: the lock sends logind's LockedHint from its own state, one call at a time (0038)")
+       "real omarchy: the lock sends logind's LockedHint from its own state, one call at a time (0051)")
     begin = service.split("  function beginLock() {", 1)[1].split("\n  }", 1)[0]
     finish = service.split("  function finishUnlock() {", 1)[1].split("\n  }", 1)[0]
     ok("onLockedChanged: syncLockedHint()" in service and "syncLockedHint()" in begin
        and begin.find("lockRequested = true") < begin.find("syncLockedHint()")
-       and finish.find("sessionLock.locked = false") < finish.find("syncLockedHint()")
-       and "syncLockedHint()" in service.split("  Component.onCompleted: {", 1)[1].split("\n  }", 1)[0],
-       "real omarchy: the hint is set at lock, cleared at unlock and sent at start (0038)")
+       and finish.find("sessionLock.locked = false") < finish.find("syncLockedHint()"),
+       "real omarchy: the hint is set at lock and cleared at unlock (0051)")
+    start = service.split("  Component.onCompleted: {", 1)[1].split("\n  }", 1)[0]
+    check = service.split("    id: strandedLockCheckProc", 1)[1].split("\n  }", 1)[0]
+    unanswered = check.find("if (exitCode === 2) return")
+    recover = check.find("root.recoverStrandedLock()")
+    hint = check.find("if (!root.strandedLock) root.syncLockedHint()")
+    ok("syncLockedHint" not in start and "checkStrandedLock()" in start
+       and check.count("syncLockedHint") == 1 and 0 <= unanswered < recover < hint,
+       "real omarchy: after a shell start the hint waits for the stranded-lock check's answer (0051)")
     proc = service.split("    id: lockedHintProc", 1)
     exited = proc[1].split("\n  }", 1)[0] if len(proc) == 2 else ""
     ok("if (root.currentlyLocked() !== lockedHintProc.value) root.syncLockedHint()" in exited
        and "root.lockedHintKnown = exitCode === 0" in exited,
-       "real omarchy: only a change made meanwhile is sent again, a failure isn't retried in a loop (0038)")
+       "real omarchy: only a change made meanwhile is sent again, a failure isn't retried in a loop (0051)")
 
 
 def lock_haptics(root):
-    """Patch 0039: haptics on the lock. Static checks: each key of the number
+    """Patch 0052: haptics on the lock. Static checks: each key of the number
     pad ticks as it is pressed (feedbackd's button-pressed, through fbcli),
     and a failed PIN or password buzzes (omamobile-failure)."""
     lock = "usr/share/omarchy/shell/plugins/lock/"
@@ -731,11 +751,11 @@ def lock_haptics(root):
     body = tap[1].split("\n        }", 1)[0] if len(tap) == 2 else ""
     ok("import Quickshell\n" in keypad
        and 'onPressed: Quickshell.execDetached(["fbcli", "-E", "button-pressed"])' in body,
-       "real omarchy: every key of the lock's number pad ticks as it is pressed (0039)")
+       "real omarchy: every key of the lock's number pad ticks as it is pressed (0052)")
     failure = service.split("  function handlePasswordFailure() {", 1)
     body = failure[1].split("\n  }", 1)[0] if len(failure) == 2 else ""
     ok('Quickshell.execDetached(["fbcli", "-E", "omamobile-failure"])' in body,
-       "real omarchy: a wrong PIN or password buzzes (0039)")
+       "real omarchy: a wrong PIN or password buzzes (0052)")
 
 
 def lock_media(root):

@@ -10,14 +10,14 @@ The phone's USB data follows the lock, as on Android:
 | Before the first session of a boot | USB as the initramfs set it up (the USB network), so a phone whose session never starts can still be reached | |
 
 - **SSH & network** is the gadget the initramfs sets up: CDC NCM (the USB network, `172.16.42.1`, SSH) and the ACM serial port.
-- **File transfer** is MTP: `umtprd` (package `umtp-responder`) on the gadget's FunctionFS, run as the session's user, sharing that user's Documents, Downloads, Music, Pictures and Videos (the XDG user folders that exist inside the home). Never the whole home: its dotfiles hold keys and configuration. A computer's file manager sees the phone as a media device.
+- **File transfer** is MTP: `umtprd` (package `umtp-responder`) on the gadget's FunctionFS, run as the session's user, sharing that user's Documents, Downloads, Music, Pictures and Videos (the XDG user folders that exist inside the home). Never the whole home: its dotfiles hold keys and configuration, and a user folder set to a place in a hidden folder (`~/.local/…`) is left out too. umtprd follows symlinks in what it lists, so its unit hides every home (`ProtectHome=tmpfs`) and `omamobile-usbd` binds only the shared folders back in, with a drop-in for the user's instance written before each start; a link inside one that leads to `~/.ssh` leads nowhere. It also runs with no network, no capabilities and no new namespaces. A computer's file manager sees the phone as a media device.
 
 ## How it works
 
 `omamobile-usbd` (system unit `omamobile-usb.service`, root) owns the gadget (`/sys/kernel/config/usb_gadget/g1`).
 
-- **Locked** is logind's `LockedHint` on seat0's active session. Omarchy's lock sets it from omamobile-omarchy 0.1.54 (patch 0038); with an older lock the hint never changes, and the phone counts as unlocked.
-- **A computer** is the USB power supply's BC1.2 detection, `usb_type` `SDP` or `CDP` (a charger reads `DCP`). The charger detects it by itself, so it works with the gadget unbound. A choice ends when VBUS goes away, not when the detection reads something else for a moment.
+- **Locked** is logind's `LockedHint` on seat0's active session. Omarchy's lock sets it from omamobile-omarchy 0.1.67 (patch 0051), which this package requires: with an older lock the hint never changes, and the phone would count as always unlocked.
+- **A computer** is the USB power supply's BC1.2 detection, `usb_type` `SDP` or `CDP` (a charger reads `DCP`). The charger detects it by itself, so it works with the gadget unbound. This is known on the OnePlus 7T Pro, whose charger reports `usb_type`. A phone whose USB supply has no `usb_type` and says only `USB` in `type` (the Pixel 7 Pro, for one) reads every port as a computer, so it asks at a wall charger too. A choice ends when VBUS goes away, not when the detection reads something else for a moment.
 - It reacts to logind's signals and the kernel's uevents (power supply, UDC, USB), and looks again every 30 s.
 - The session's side, `omamobile-usb-prompt` (user unit), asks in a critical notification (it stays until answered) and withdraws it when the question no longer stands (locked, unplugged, chosen elsewhere). A dismissed question leaves the phone charging; `omamobile-usb ask` asks again.
 - Stopping the unit (`systemctl stop omamobile-usb`, or removing the package) puts the USB network back. `systemctl mask omamobile-usb` keeps it off at boot (`disable` doesn't remove the package's wants link).

@@ -505,9 +505,19 @@ def cmd_daemon():
     hall = Hall()
     motor = Motor()
     fall = FallWatch(conf)
-    stopping = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stopping.set())
-    signal.signal(signal.SIGINT, lambda *_: stopping.set())
+    # A plain flag, not an Event: the handler runs in the main thread between
+    # bytecodes, and Event.set() there takes the lock an interrupted
+    # Event.wait() may hold (not reentrant), so a stop at the wrong moment
+    # would deadlock, systemd would kill the daemon, and the finally that
+    # lowers the camera would never run. The loop polls it at least every
+    # 0.2 s (fall.fell.wait below).
+    stopping = False
+
+    def stop(*_):
+        nonlocal stopping
+        stopping = True
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
     where, up, down = position(hall, conf)
     log(f"start: {where} (up {up}, down {down})")
     if where != "down":
@@ -515,7 +525,7 @@ def cmd_daemon():
     idle_since = None
     held = False     # pushed in, fell, or a move failed: wait for the camera to go idle
     try:
-        while not stopping.is_set():
+        while not stopping:
             state = front_sensor_state()
             where, up, _ = position(hall, conf)
             # The accelerometer only while the camera is out or about to come out
@@ -527,7 +537,7 @@ def cmd_daemon():
                     motor.move(hall, conf, "down")
                     if state == "active":
                         held = True
-                stopping.wait(0.2)
+                fall.fell.wait(0.2)
                 continue
             if state == "active":
                 idle_since = None

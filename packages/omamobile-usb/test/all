@@ -30,6 +30,12 @@ grep -qxF 'User=%i' "$t/stage/usr/lib/systemd/system/omamobile-usb-mtp@.service"
 grep -qxF 'Type=notify' "$t/stage/usr/lib/systemd/system/omamobile-usb-mtp@.service" || fail "umtprd's unit waits for its descriptors"
 grep -qxF 'LOCKED=off' etc/omamobile/usb.conf && grep -qxF 'UNLOCKED=ask' etc/omamobile/usb.conf || fail "defaults: off while locked, ask"
 grep -q 'umtp-responder' PKGBUILD || fail "depends on umtp-responder"
+grep -q "'omamobile-omarchy>=0.1.69'" PKGBUILD || fail "depends on the lock that sets LockedHint (omamobile-omarchy 0.1.67, patch 0051)"
+mu=$t/stage/usr/lib/systemd/system/omamobile-usb-mtp@.service
+for l in ProtectHome=tmpfs PrivateNetwork=yes CapabilityBoundingSet= RestrictNamespaces=yes NoNewPrivileges=yes; do
+  grep -qxF "$l" "$mu" || fail "umtprd's unit: $l"
+done
+grep -q '^BindPaths=\|^ProtectHome=\(yes\|read-only\|no\)' "$mu" && fail "umtprd's unit binds nothing itself; the daemon's drop-in does"
 if command -v systemd-analyze >/dev/null; then
   systemd-analyze verify --root="$t/stage" --man=no "$t/stage/usr/lib/systemd/system/omamobile-usb.service" 2>&1 \
     | grep -v "Failed to prepare filename\|is not executable\|systemd-logind" | grep . && fail "systemd-analyze verify"
@@ -37,9 +43,10 @@ fi
 pass "install stages the daemon, the CLI, the prompt, the units and their wants links"
 
 # ---------------------------------------------------------------- fakes
-f=$t/f; mkdir -p "$f/bin" "$f/home/Pictures" "$f/home/Documents" "$f/home/.ssh" "$f/home/.config" "$f/run"
+f=$t/f; mkdir -p "$f/bin" "$f/home/Pictures" "$f/home/Documents" "$f/home/.ssh" "$f/home/.config" "$f/run" "$f/home/.local/dl"
 ln -s /etc "$f/home/Music"          # a symlink out of the home: never shared
-printf 'XDG_PICTURES_DIR="$HOME/Pictures"\nXDG_DOCUMENTS_DIR="$HOME/Documents"\nXDG_MUSIC_DIR="$HOME/Music"\n' > "$f/home/.config/user-dirs.dirs"
+ln -s .local "$f/home/media"        # a user dir reached through a link to a hidden folder: never shared
+printf 'XDG_PICTURES_DIR="$HOME/Pictures"\nXDG_DOCUMENTS_DIR="$HOME/Documents"\nXDG_MUSIC_DIR="$HOME/Music"\nXDG_DOWNLOAD_DIR="$HOME/.local/dl"\nXDG_VIDEOS_DIR="$HOME/media/dl"\n' > "$f/home/.config/user-dirs.dirs"
 G=$f/gadget
 mkdir -p "$G/configs/c.1/strings/0x409" "$G/strings/0x409" "$G/functions/ncm.usb0" "$G/functions/acm.GS0" "$f/udc/a600000.usb"
 echo "NCM + ACM" > "$G/configs/c.1/strings/0x409/configuration"
@@ -67,6 +74,7 @@ q=0; [[ \$1 == is-active ]] && { [[ \$2 == -q ]] && shift; shift
 case \$1 in
   start) echo "start \$2" >> $f/ops; [[ -e $f/mtp-broken ]] && exit 1; touch $f/run/ffs/ep1 $f/mtp-active ;;
   stop) echo "stop \$2" >> $f/ops; rm -f $f/mtp-active $f/run/ffs/ep1 ;;
+  daemon-reload) echo "daemon-reload" >> $f/ops ;;
 esac
 EOF
 cat > "$f/bin/mount" <<EOF
@@ -82,7 +90,7 @@ chmod +x "$f/bin"/*
 C=$f/usb.conf; printf 'LOCKED=off\nUNLOCKED=ask\n' > "$C"
 d() {
   PATH=$f/bin:$PATH USB_GADGET=$G USB_UDC_CLASS=$f/udc USB_SUPPLY_CLASS=$f/supply USB_BUS_DEVICES=$B \
-    USB_RUN=$f/run USB_CONF=$C USB_FAKE_SESSION=$S USB_MONITORS=0 USB_ONCE=1 lib/omamobile-usbd 2>> "$f/log"
+    USB_RUN=$f/run USB_CONF=$C USB_UNIT_DIR=$f/units USB_FAKE_SESSION=$S USB_MONITORS=0 USB_ONCE=1 lib/omamobile-usbd 2>> "$f/log"
 }
 st() { sed -n "s/^$1=//p" "$f/run/state"; }
 links() { (cd "$G/configs/c.1" && for l in *; do [[ -L $l ]] && printf '%s ' "$l"; done; echo); }
@@ -151,13 +159,29 @@ grep -qx "start omamobile-usb-mtp@owner.service" "$f/ops" || fail "umtprd starte
 m=$f/run/umtprd.conf
 grep -qxF "storage \"$f/home/Pictures\" \"Pictures\" \"rw\"" "$m" && grep -qxF "storage \"$f/home/Documents\" \"Documents\" \"rw\"" "$m" \
   || fail "the media folders are shared"
-grep -q "Music\|\.ssh\|storage \"$f/home\" " "$m" && fail "never the home, its dotfiles or a folder that leads out of it"
+grep -q "Music\|\.ssh\|\.local\|/dl\"\|storage \"$f/home\" " "$m" && fail "never the home, its dotfiles or a folder that leads out of it"
+grep -q "$f/home/.local/dl left out (a hidden folder)" "$f/log" && grep -q "$f/home/media/dl left out (a hidden folder)" "$f/log" || fail "a user dir in a hidden folder is left out, with a log line"
 grep -qxF "usb_dev_path \"$f/run/ffs/ep0\"" "$m" && grep -qxF 'show_hidden_files 0x0' "$m" && grep -qxF 'product "OnePlus 7T Pro"' "$m" \
   || fail "umtprd's configuration"
-pass "file transfer: FunctionFS for the user, umtprd as the user, only the media folders"
+dropin=$f/units/omamobile-usb-mtp@owner.service.d/50-storages.conf
+[[ $(grep '^BindPaths=' "$dropin" | sort) == "$(printf 'BindPaths="%s"\nBindPaths="%s"' "$f/home/Documents" "$f/home/Pictures")" ]] \
+  && grep -qx '\[Service\]' "$dropin" || fail "the unit's drop-in binds exactly the shared folders ($(cat "$dropin" 2>/dev/null))"
+grep -q '\.ssh\|\.local\|/dl"\|Music\|BindPaths=.*/home"$' "$dropin" && fail "the drop-in binds nothing else of the home"
+grep -n "daemon-reload\|^start" "$f/ops" | sed -n '1,2p' | tr '\n' ' ' | grep -c '^[0-9]*:daemon-reload [0-9]*:start' >/dev/null \
+  || fail "systemd reloads the drop-in before umtprd starts ($(cat "$f/ops"))"
+pass "file transfer: FunctionFS for the user, umtprd as the user, only the media folders, bound into an empty home"
 
 send "mode both"; d
 [[ $(links) == "acm.GS0 ffs.mtp ncm.usb0 " && $(st mode) == both ]] || fail "both ($(links))"
+send "mode charge"; d; : > "$f/ops"; mkdir -p "$f/units/omamobile-usb-mtp@someone.service.d"
+send "mode files"; d
+grep -q daemon-reload "$f/ops" && fail "an unchanged drop-in doesn't reload systemd"
+[[ ! -e $f/units/omamobile-usb-mtp@someone.service.d ]] || fail "another user's drop-in is removed"
+mkdir "$f/home/Videos:x"; printf 'XDG_VIDEOS_DIR="$HOME/Videos:x"\n' >> "$f/home/.config/user-dirs.dirs"
+send "mode charge"; d; send "mode files"; d
+[[ $(st mode) == files ]] && ! grep -q 'Videos' "$dropin" "$m" && grep -q "Videos:x left out" "$f/log" \
+  || fail "a folder the drop-in can't carry is left out, the rest shared"
+send "mode both"; d
 send "mode charge"; d
 [[ -z $(udc) && ! -e $f/mtp-active ]] || fail "charge stops umtprd"
 touch "$f/mtp-broken"; : > "$f/ops"; send "mode both"; d
@@ -190,7 +214,7 @@ pass "LOCKED=keep, UNLOCKED defaults, ask, a configuration that isn't code, a se
 unlock; unplug; d; plug SDP; d
 [[ -z $(udc) ]] || fail "charging only before the stop"
 ( PATH=$f/bin:$PATH USB_GADGET=$G USB_UDC_CLASS=$f/udc USB_SUPPLY_CLASS=$f/supply USB_BUS_DEVICES=$B \
-  USB_RUN=$f/run USB_CONF=$C USB_FAKE_SESSION=$S USB_MONITORS=0 USB_TICK=1 exec lib/omamobile-usbd 2>> "$f/log" ) &
+  USB_RUN=$f/run USB_CONF=$C USB_UNIT_DIR=$f/units USB_FAKE_SESSION=$S USB_MONITORS=0 USB_TICK=1 exec lib/omamobile-usbd 2>> "$f/log" ) &
 dp=$!
 for _ in $(seq 1 50); do [[ -p $f/run/ctl && $(st ask) == 1 ]] && break; sleep 0.1; done
 lock; send tick; sleep 1.5; [[ $(st policy) == locked ]] || fail "the running daemon sees a lock"

@@ -1,40 +1,60 @@
-# SPDX-License-Identifier: MIT
-# hexagonrpc: FastRPC library and hexagonrpcd, the file server a Qualcomm
-# DSP's sensors PD reads its registry, sensor configs and DSP libraries from
-# (Snapdragon sensors behind the SLPI or ADSP). Not in Arch Linux ARM's
-# repositories, so we build it. A device package runs hexagonrpcd with its
-# own root directory (the phone's own files, never shipped).
+# SPDX-License-Identifier: 0BSD
+# Upstream FastRPC reverse-tunnel daemon (linux-msm/hexagonrpc). Serves
+# device-local sensor configs, registry files, and DSP libraries to Qualcomm
+# DSPs (such as SM8250 SDSP/SLPI, SM8150 SLPI) over /dev/fastrpc-* so libssc
+# and iio-sensor-proxy can enumerate hardware sensors.
 #
-# Source: upstream's git, pinned by commit and checksum (v0.5.0 plus 20,
-# the commit the dodge bring-up ran), with two changes: the listener keeps serving after a
-# call it does not implement instead of quitting, and /sys/project_info is
-# served from the root directory (OnePlus's SLPI firmware reads the project
-# name from there).
+# One package for every phone that runs it (#1215, #931). Source: upstream's
+# git, pinned by commit and checksum: v0.5.0 plus 20 (upstream's interp4
+# conversion and handle API), the commit the OnePlus 13, 8T and 7T Pro runs
+# used. Four changes, applied in order with no fuzz:
+#   0001 the listener keeps serving after a call it does not implement,
+#        instead of quitting (OnePlus 13);
+#   0002 /sys/project_info is served from the root directory (OnePlus's
+#        SLPI firmware reads the project name there; OnePlus 7T Pro);
+#   0003 the sensor registry's sns_reg_version and parsed_file_list.csv
+#        are served beside it, empty when missing (OnePlus 8T, #1138;
+#        the S20 FE and 7T Pro have sns_reg_version);
+#   0004 /sys/class/sensors/ssc_core/ssc_hw_rev is served from
+#        <root>/socinfo/ssc_hw_rev, empty when missing (S20 FE, #1215).
+# Maintainer: Santiago <villavicencioandrs@gmail.com>
+
 pkgname=hexagonrpc
 pkgver=0.5.0.r20.gda7a374
-pkgrel=3
-pkgdesc="FastRPC library and file server for Qualcomm Hexagon DSPs"
+pkgrel=6
+pkgdesc='FastRPC ioctl wrapper and reverse-tunnel daemon for Qualcomm Hexagon DSPs'
 arch=(aarch64)
-url="https://github.com/linux-msm/hexagonrpc"
-license=('GPL-3.0-or-later')
+url='https://github.com/linux-msm/hexagonrpc'
+license=(GPL-3.0-or-later)
 depends=(glibc)
-makedepends=(git meson)
+makedepends=(git meson ninja linux-api-headers)
 provides=(hexagonrpcd libhexagonrpc.so)
 conflicts=(hexagonrpcd)
-source=("hexagonrpc::git+https://github.com/linux-msm/hexagonrpc.git#commit=da7a3742ab8d5273a281b70ee11f16fb2cb6a690"
+_commit=da7a3742ab8d5273a281b70ee11f16fb2cb6a690
+source=("hexagonrpc::git+https://github.com/linux-msm/hexagonrpc.git#commit=$_commit"
+        hexagonrpc.sysusers
+        60-hexagonrpc.rules
         0001-listener-keep-serving-after-an-unsupported-method.patch
-        0002-rpcd-serve-sys-project_info.patch)
+        0002-rpcd-serve-sys-project_info.patch
+        0003-rpcd-builder-serve-sns-reg-version.patch
+        0004-rpcd-builder-serve-ssc_hw_rev.patch)
 # The git source is pinned by its commit above and by the sha256 makepkg
 # takes of that commit's `git archive --format tar` (pacman 6.1 and later);
-# the patches by sha256
+# the other files by sha256
 sha256sums=('01a46df2b3417a7efb5fa972e16bcfa4bc67a8319cd221d5fcb355824c64199b'
+            'e0a6b4f3b70a29adcf16566b40006fe5c7c5d8314fdf8ff19abe9bd67e39511b'
+            '1d4bda3814eb1e0134848d260c62eae181cf851755423ec01d409b69d3525263'
             '1e4366e40833524e39612b1c82058affe6477dc70aa50d336572deb929228bf4'
-            '2a8ca9df6f0b5ab1f0f4847520e01a2e52a1241bcce8885925b2cd85be55a3da')
+            '2a8ca9df6f0b5ab1f0f4847520e01a2e52a1241bcce8885925b2cd85be55a3da'
+            '7c6e646c907f853df06a8795003ea193fea866d97816a117c036dd830a789c82'
+            'c7ce57077c3a35aa4488ed3d3c4d19a3425d6be0938de57535b48c43cd7dd4f0')
 
 prepare() {
   cd hexagonrpc
-  patch -Np1 -i ../0001-listener-keep-serving-after-an-unsupported-method.patch
-  patch -Np1 -i ../0002-rpcd-serve-sys-project_info.patch
+  patch -Np1 -F0 -i ../0001-listener-keep-serving-after-an-unsupported-method.patch
+  patch -Np1 -F0 -i ../0002-rpcd-serve-sys-project_info.patch
+  patch -Np1 -F0 -i ../0003-rpcd-builder-serve-sns-reg-version.patch
+  patch -Np1 -F0 -i ../0004-rpcd-builder-serve-ssc_hw_rev.patch
 }
 
 build() {
@@ -42,6 +62,12 @@ build() {
   meson compile -C build
 }
 
+check() {
+  meson test -C build --print-errorlogs
+}
+
 package() {
   meson install -C build --destdir "$pkgdir"
+  install -Dm644 hexagonrpc.sysusers "$pkgdir/usr/lib/sysusers.d/hexagonrpc.conf"
+  install -Dm644 60-hexagonrpc.rules "$pkgdir/usr/lib/udev/rules.d/60-hexagonrpc.rules"
 }

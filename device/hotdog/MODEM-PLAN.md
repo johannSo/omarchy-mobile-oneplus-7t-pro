@@ -124,7 +124,34 @@ Backups (off-repo, they hold the IMEI):
 - **The reference: `~/android/reference/hotdog/nv-2026-11-14`** (`modemst1`,
   `modemst2`, `fsg`, `fsc`, `oem_stanvbk`, `oem_dycnvbk`, `persist`, each
   checked against a second read on the phone). Every check before radio work
-  is against this set. Our boots since have kept these partitions `ro`.
+  is against this set. Our boots since have kept these partitions `ro`,
+  with one exception found on 2026-11-29: `persist` was mounted writable
+  once, on 2026-11-15 at about 20:54 (dated below), by something not yet
+  known. Its files are unchanged; only its superblock's mount count and
+  times differ (SENSORS-PLAN R4, the NV check after it). A read-only copy
+  from 11-29 (`persist-2026-11-29.img`, beside the set) holds it as it is
+  now.
+- **The mount's date (2026-12-07, read-only).** The phone's `persist`
+  superblock (`dumpe2fs -h`) reads mount count 17, last mount
+  1970-01-15 20:12:05 and last write 20:13:03, both in the raw RTC time a
+  boot starts with; the 11-14 copy reads 16 and 1970-01-01 12:54:13. So
+  one mount in between. Its free blocks and inodes, and its "last mounted
+  on" (`/mnt/vendor/persist`), are the same in both copies. The RTC's
+  offset to real time, read the same day (`/sys/class/rtc/rtc0/since_epoch`
+  against `date`), puts the mount at 2026-11-15 20:54 CET; the same offset
+  turns boot -13's raw first entry (1970-01-27 22:37:18) into its real
+  start (11-27 23:19) within a minute, so the RTC ran on without a reset
+  at least from 11-27. On 11-15 the journal has boot -21 ending at 18:35
+  and boot -19 starting at 21:07, and between them only boot -20: six
+  minutes in the journal, with a clock that never synced, which ended in
+  a hard lockup (`watchdog: CPU5: Watchdog detected hard LOCKUP on
+  cpu 6`). Its saved journal starts 1,239 s into the boot, after the
+  kernel's start, so it holds no `EXT4-fs (sda2)` line, and nothing else
+  in it mounts a partition. The mount happened in those first 20 minutes
+  of boot -20, or in a boot that never reached the journal (a RAM boot);
+  which program mounted it can't be read from what's left. The checksum
+  check on 2026-12-07 found every partition as in the 11-14 set except
+  `persist`, which matched the 11-29 copy: nothing has changed since.
 - Before it: `~/android/reference/hotdog/partitions` (2026-10-31 23:30). It
   was taken after the first MSM restore (2026-10-31, OxygenOS 10.0.14) and
   before the second (2026-11-01, about 12:30; BRINGUP-M1 "Slots"), and
@@ -172,6 +199,23 @@ done | diff - ~/android/reference/hotdog/nv-2026-11-14/SHA256SUMS && echo same
 | `overlays/voice.dtso` | turns on MVM, CVS, CVP and the `VoiceMMode1` link |
 | kernel `omamobile-hotdog-voice` @ `ce58cc9c3759` | upstream 743b5c86276b, cherry-picked: the QRTR core replays the remote's HELLO to the name service once our HELLO is out, so the modem learns the local services (R9) |
 | `omamobile-device-hotdog` 0.1.10 | `omamobile-rmtfs` ends rmtfs with SIGKILL, so it no longer stops the modem at shutdown; `omamobile-hotdog-modem-recovery` turns the modem's recovery off before that and on again at start (R9) |
+| `omamobile-device-hotdog` 0.1.30 | rmtfs and tqftpserv from the shared `rmtfs` and `tqftpserv` packages (#1215), no longer built here: the package `depends` on them and its own units run `/usr/bin/rmtfs -r -P -s` and `/usr/bin/tqftpserv`, each with `Conflicts=` on the shared package's unit. The same rmtfs and qrtr releases as before (1.3, 1.2); tqftpserv 1.3 or later (1.2 let `/readwrite//x` reach `/x`), sandboxed to its state directory |
+
+*2026-12-07, 0.1.30 with #1215's packages* (`qrtr` 1.2-1, `rmtfs` 1.3-1,
+`tqftpserv` 1.3-1 from #1215 at `754bd940`, built on the phone;
+`7.3.0-rc6-omamobile-crypt1-gf3a11a5f5062`, `boot_a`; the NV check above
+passed before and after). One boot (`systemctl reboot`): pass. Both units
+ran the shared binaries (`/proc/<pid>/exe` `/usr/bin/rmtfs` and
+`/usr/bin/tqftpserv`), the shared packages' own units stayed inactive, and
+the sandbox applied (`ProtectSystem=strict`, `NoNewPrivileges=yes`). The
+modem was up at 16.0 s; tqftpserv rejected `ota_firewall/ruleset` as on
+every boot and wrote `mcfg.tmp` and `server_check.txt` to
+`/var/lib/tqftpserv`; ath10k's QMI came at 18.0 s and its firmware at
+21.6 s. At 5 minutes: no crash line, no unit restart; the SIM registered
+(LTE, home, attached), mobile data 4 of 4 pings over `qmapmux0.0`, Wi-Fi
+associated 10 s after its saved soft block was lifted, 3 of 3 pings.
+`tqftpserv` 1.3 links `liblzma` and `libzstd`. The phone went back to its
+own device package afterwards.
 
 Not done: VoLTE
 (the modem's carrier configurations, MCFG, are served but none is selected:

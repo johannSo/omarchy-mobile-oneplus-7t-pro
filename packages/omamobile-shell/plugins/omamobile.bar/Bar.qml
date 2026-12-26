@@ -71,6 +71,25 @@ Item {
   readonly property bool showUnread: StatusModel.iconShown(barConfig, "unread")
   readonly property string quickSettingsId: String(setting("quickSettings", "omamobile.quicksettings"))
 
+  // A camera hole in a corner of the panel (OnePlus 8T: top left) sits where
+  // the clock or the battery would. bar.cutoutLeft and bar.cutoutRight keep
+  // that many logical px clear at each end of the strip; a device package
+  // sets its phone's in /usr/share/omamobile/shell/bar-cutout.json
+  // ({"left": n, "right": n}) and shell.json wins over it. Never less than
+  // the stock inset.
+  property var deviceCutout: ({})
+  FileView {
+    path: (Quickshell.env("OMAMOBILE_SHELL_SHARE") || "/usr/share/omamobile/shell") + "/bar-cutout.json"
+    printErrors: false
+    onLoaded: root.deviceCutout = StatusModel.parseCutout(text())
+  }
+  function cutout(name, side) {
+    var value = Number(setting(name, deviceCutout[side]))
+    return Math.max(Style.spacing.huge, isFinite(value) ? value : 0)
+  }
+  readonly property real insetLeft: cutout("cutoutLeft", "left")
+  readonly property real insetRight: cutout("cutoutRight", "right")
+
   // A full bar may read the notification service's do-not-disturb state
   // through the host's narrow proxy.
   readonly property var notifications: shell && typeof shell.firstPartyServiceFor === "function"
@@ -295,11 +314,6 @@ Item {
     openQuickSettings()
   }
 
-  function openBluetoothPanel() {
-    if (shell && typeof shell.summon === "function")
-      shell.summon(quickSettingsId, JSON.stringify({ source: "bar", page: "bluetooth" }))
-  }
-
   function toggleQuickSettings() {
     if (shell && typeof shell.toggle === "function")
       shell.toggle(quickSettingsId, JSON.stringify({ source: "bar" }))
@@ -356,8 +370,8 @@ Item {
       Item {
         z: 1
         anchors.fill: parent
-        anchors.leftMargin: Style.spacing.huge
-        anchors.rightMargin: Style.spacing.huge
+        anchors.leftMargin: root.insetLeft
+        anchors.rightMargin: root.insetRight
 
         Text {
           id: clockText
@@ -484,10 +498,16 @@ Item {
               text: root.bluetoothConnected ? "󰂱" : "󰂯"
             }
 
-            // With bar.cardsOnTap, a tap opens quick settings' Bluetooth panel
-            // (not Omarchy's card: the phone's panel makes the phone visible
-            // while it is open and shows the code a pairing asks to confirm);
-            // a pull opens quick settings.
+            // Omarchy's bluetooth panel, unseen but for its popup.
+            Loader {
+              id: bluetoothPanel
+              anchors.fill: parent
+              active: root.cardsOnTap
+              source: "file://" + root.omarchyPath + "/shell/plugins/panels/bluetooth/Panel.qml"
+              onLoaded: { item.bar = root; item.opacity = 0 }
+            }
+
+            // With bar.cardsOnTap, a tap opens the card; a pull opens quick settings.
             MouseArea {
               anchors.fill: parent
               anchors.leftMargin: -Style.space(8)
@@ -499,8 +519,8 @@ Item {
               onPositionChanged: function(mouse) {
                 if (!pulled && mouse.y - pressY > Style.space(14)) { pulled = true; root.pullOpen() }
               }
-              onClicked: if (!pulled) root.openBluetoothPanel()
-              function triggerPress(button) { root.openBluetoothPanel() }
+              onClicked: if (!pulled && bluetoothPanel.item) bluetoothPanel.item.toggle()
+              function triggerPress(button) { if (bluetoothPanel.item) bluetoothPanel.item.toggle() }
               Component.onCompleted: root.clickTargets = root.clickTargets.concat([this])
               Component.onDestruction: root.clickTargets = root.clickTargets.filter(function(t) { return t !== this }, this)
             }

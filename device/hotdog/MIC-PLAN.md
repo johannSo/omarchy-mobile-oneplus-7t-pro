@@ -366,6 +366,40 @@ overlay and build the next `boot_a` from that.
   rule; `pw-record` is then clean. The kernel side (q6asm-dai capture at
   24 bits behind a 16-bit back end) is open. PipeWire drives `ADC4` as
   the source's volume (100 % = gain 20).
+  *2026-11-30:* the same offset made the speakers near silent: PipeWire
+  opened MultiMedia1 at S24_LE, and q6asm hands the ADSP a 24-bit format
+  block, whose samples sit in the top 24 bits of each 32-bit word, so
+  every sample reached the amplifiers 8 bits low (48 dB). device-hotdog
+  0.1.29 pins the playback node to S16LE too; the rule file is now
+  `51-omamobile-hotdog-audio.conf`.
+  *2026-12-07, listening run at S16LE* (`7.3.0-rc6-omamobile-crypt1-gf3a11a5f5062`,
+  device-hotdog with the 0.1.29 rule; the playback PCM's `hw_params` read
+  `S16_LE` at every step). One capsule at a time (the left channel is the
+  top amplifier, the earpiece; the right the bottom speaker): a 1 kHz tone
+  at -6 dBFS for 3 s, then pink noise at -12 dBFS RMS for 4 s, at sink
+  volume 0.25, 0.50, 0.75, 0.90 and 1.00 (`wpctl`), the phone on the table,
+  the owner listening from 10-20 cm. **The owner heard both capsules clean
+  at every step: no rattle, buzz or crackle, up to 1.00.** Levels from the
+  voice mic (`pw-record`, RMS over the take):
+
+  | Volume | Top, tone | Top, noise | Bottom, tone | Bottom, noise |
+  | --- | --- | --- | --- | --- |
+  | 0.25 | -29.8 | -42.0 | -83.6 | -81.0 |
+  | 0.50 | -26.7 | -24.3 | -66.0 | -62.8 |
+  | 0.75 | -18.2 | -14.3 | -56.6 | -52.5 |
+  | 0.90 | -12.0 | -8.3 (clips) | -52.8 | -48.1 |
+  | 1.00 | -8.1 | -7.2 (clips) | -50.8 | -46.1 |
+
+  dBFS; the top capsule with the mic at 1.00 (gain 20; floor -47 to -59
+  dBFS), the bottom with the mic at 0.25, because at 1.00 the voice mic,
+  which sits next to the bottom speaker, clipped from 0.50 on. The top's
+  0.25 tone reading is the take's start click (peak 0 dBFS), not the tone.
+  The bottom speaker's tone rises by 9.4, 3.8 and 2.0 dB from 0.50 to
+  0.75, 0.90 and 1.00, where the volume curve (cubic) predicts 10.6, 4.7
+  and 2.7: about 1 dB short at the top, nothing that reads as limiting.
+  So the earpiece stays at the speaker gain for media, as the profile has
+  it: it is clean at the top of the range, and a lower default volume would
+  take level from the bottom speaker too.
 - M8 (the owner tested playback and recording, then gave the go): the
   blacklist file removed; `fastboot flash boot_a` of the RAM-booted image
   (slot A `retry-count` 6 before, 7 after, `slot-successful` still no);

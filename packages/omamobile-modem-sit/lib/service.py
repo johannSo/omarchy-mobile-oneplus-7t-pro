@@ -640,6 +640,10 @@ class Service:
                 # out. Released through its record before a new one.
                 print('Internet bearer listed without its setup; releasing it first', flush=True)
                 data_call.deactivate(self.client, cid)
+                # The list as the release left it: the network can end the
+                # IMS bearer together with this one (#1170), and the check
+                # below must see that, not the list from before.
+                items = data_call.entries(self.client.request(0x0602, timeout=10))
             else:
                 state_path.unlink(missing_ok=True)
                 response_path.unlink(missing_ok=True)
@@ -685,15 +689,19 @@ class Service:
             self.sim = sim_status(self.client.request(0x0200, timeout=5))
         except (ModemError, TimeoutError, ValueError) as error:
             print('SIM status poll failed:', type(error).__name__, flush=True)
+        raw_radio = None
         try:
             value = self.client.request(0x0801, timeout=5)
             if len(value) >= 4:
-                self.radio = RADIO.get(struct.unpack_from('<I', value)[0], 'unknown')
+                raw_radio = struct.unpack_from('<I', value)[0]
+                self.radio = RADIO.get(raw_radio, 'unknown')
         except (ModemError, TimeoutError) as error:
             print('Radio state poll failed:', type(error).__name__, flush=True)
+        registered = False
         try:
             ps = self.client.request(0x0701, timeout=5)
             if len(ps) >= 4:
+                registered = ps[0] in (1, 5)
                 self.net['reg'] = {0: 'not-registered', 1: 'home', 2: 'searching', 3: 'denied',
                                    5: 'roaming'}.get(ps[0], 'unknown')
                 self.net['rat'] = RATS.get(ps[3], str(ps[3]))
@@ -709,6 +717,10 @@ class Service:
                 self.net.update(operator='', plmn='')
         except (ModemError, TimeoutError, ValueError) as error:
             print('Status poll failed:', type(error).__name__, flush=True)
+        # The S5400 answers GET_RADIO_POWER with 1 (STOP_NETWORK) at AT+CFUN=1
+        # while registered. Only this poll's own reads count, not a stale reg.
+        if raw_radio == 1 and registered:
+            self.radio = 'on'
         self.publish()
 
     def pump(self):
@@ -993,12 +1005,26 @@ class Service:
             if action == 'accept':
                 if call['state'] not in ('ringing-in', 'waiting'):
                     raise RuntimeError('Call is not ringing')
+                # A second accept while the first is under way (the earpiece
+                # set-up takes ~2 s with no feedback, and a tap repeats, or
+                # two clients answer): answered once. Sent again, the modem
+                # refused it (error 2) while the call went active.
+                if call.get('answering'):
+                    return {}
                 if len(self.live()) != 1:
                     raise RuntimeError('Call waiting is not supported yet')
+                call['answering'] = True
                 self.audio_start()
                 try:
                     # Ordinary voice, audio send/receive, no video.
                     self.client.request(0x0d02, struct.pack('<HHH', 1, 1, 0))
+                except ModemError:
+                    # The modem answered "no": nothing is uncertain, the call
+                    # still rings. The release deadline is for an unknown
+                    # outcome; armed here, it switched the radio off 12 s into
+                    # a call that a refused duplicate answer had left active.
+                    call['answering'] = False
+                    raise
                 except BaseException:
                     self.hangup_deadline = time.monotonic() + 12
                     raise

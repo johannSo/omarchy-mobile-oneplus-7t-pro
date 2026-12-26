@@ -282,6 +282,35 @@ class ServiceTests(unittest.TestCase):
     def test_radio_state_10_is_on(self):
         self.assertEqual(app_service.RADIO[10], 'on')
 
+    def poll_with(self, radio, ps):
+        def request(ident, *args, **kwargs):
+            if ident == 0x0801:
+                return struct.pack('<I', radio)
+            if ident == 0x0701:
+                if ps is None:
+                    raise TimeoutError()
+                return bytes([ps, 0, 0, 14])
+            raise TimeoutError()
+        self.client.request.side_effect = request
+        self.service.next_poll = 0
+        self.service.publish = Mock()
+        with patch('builtins.print'):
+            self.service.poll()
+        return self.service.radio
+
+    def test_registered_modem_reading_radio_1_is_on(self):
+        self.assertEqual(self.poll_with(1, 1), 'on')
+        self.assertEqual(self.poll_with(1, 5), 'on')
+
+    def test_radio_1_stays_off_without_a_registration_read_this_poll(self):
+        self.service.net['reg'] = 'home'                  # stale from an earlier poll
+        self.assertEqual(self.poll_with(0, None), 'off')
+        self.assertEqual(self.poll_with(1, None), 'off')
+        self.assertEqual(self.poll_with(1, 0), 'off')
+
+    def test_radio_10_is_on_unregistered_too(self):
+        self.assertEqual(self.poll_with(10, 0), 'on')
+
     def test_lte_rsrp_and_signal_percent(self):
         self.assertEqual(app_service.lte_rsrp(self.signal_packet(4, 109)[8:]), -109)
         self.assertIsNone(app_service.lte_rsrp(self.signal_packet(0, 109)[8:]))       # no LTE bit
@@ -317,6 +346,48 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(self.service.release_unconfirmed)
         self.assertEqual(self.service.live(), [call])
         self.assertTrue(json.loads((self.root/'active.json').read_text()))
+
+
+class AnswerOnceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.paths = patch.object(paths, 'RUN', self.root); self.paths.start()
+        self.db = app_service.database(self.root/'db')
+        self.client = Mock(); self.client.next_indication.return_value = None
+        self.service = app_service.Service(self.client, self.db)
+        self.service.ready = Mock()
+        self.service.audio_start = Mock()
+        self.call = self.service.new_call('+12025550123', 'incoming', 'ringing-in', 3)
+
+    def tearDown(self):
+        self.db.close(); self.paths.stop(); self.tmp.cleanup()
+
+    def answers(self):
+        return [c for c in self.client.request.call_args_list if c.args and c.args[0] == 0x0d02]
+
+    def test_a_second_accept_while_answering_is_not_sent(self):
+        self.client.request.return_value = b''
+        self.service.dispatch(dict(action='accept', id=self.call['id']))
+        self.service.dispatch(dict(action='accept', id=self.call['id']))   # still ringing-in: no state yet
+        self.assertEqual(len(self.answers()), 1)
+        self.assertIsNone(self.service.hangup_deadline)
+
+    def test_a_refused_answer_arms_no_release_deadline(self):
+        self.client.request.side_effect = app_service.ModemError(2, b'')
+        with self.assertRaises(app_service.ModemError):
+            self.service.dispatch(dict(action='accept', id=self.call['id']))
+        self.assertIsNone(self.service.hangup_deadline)
+        self.client.request.side_effect = None
+        self.client.request.return_value = b''
+        self.service.dispatch(dict(action='accept', id=self.call['id']))   # may be tried again
+        self.assertEqual(len(self.answers()), 2)
+
+    def test_an_answer_with_no_reply_still_arms_it(self):
+        self.client.request.side_effect = TimeoutError('SIT AIMS_ANSWER')
+        with self.assertRaises(TimeoutError):
+            self.service.dispatch(dict(action='accept', id=self.call['id']))
+        self.assertIsNotNone(self.service.hangup_deadline)
 
 
 class RefusedAudioTests(unittest.TestCase):

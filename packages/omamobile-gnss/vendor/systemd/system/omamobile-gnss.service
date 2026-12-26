@@ -7,7 +7,7 @@
 # main process is omamobile-gnss-qmi-loc, and its stop ends the modem's
 # LOC session.
 [Unit]
-Description=Omamobile GNSS (Pixel 7 Pro: BCM4775x, stock lhd and gpsd; Pixel 9a: the modem's Kepler through the stock HAL; Qualcomm phones: the modem's QMI LOC)
+Description=Omamobile GNSS (Pixel 7 Pro: BCM4775x, stock lhd and gpsd; Pixel 9a and 10a: the modem's Kepler through the stock HAL; Qualcomm phones: the modem's QMI LOC)
 After=network-online.target
 StopWhenUnneeded=yes
 ConditionPathExists=|/usr/lib/omamobile-vendor/gnss/root

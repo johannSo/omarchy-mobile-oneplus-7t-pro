@@ -121,9 +121,10 @@ fails=0
 fail() { echo "not ok - $*"; fails=$((fails + 1)); }
 pass() { echo "ok - $*"; }
 skip() { echo "ok - $* # SKIP"; }
-# Each name as a whole word (no letter either side), so a person called
-# Tillman isn't taken for an AI.
-ai='(^|[^[:alpha:]])(claude|anthropic|openai|chatgpt|codex|copilot|gemini|cursor|llm)([^[:alpha:]]|$)|\[bot\]'
+# Each name as a whole word or with a short glued suffix (ai, bot, agent,
+# code, cli) and no letter outside it, so a person called Tillman, or an
+# address at precursor.example, isn't taken for an AI.
+ai='(^|[^[:alpha:]])(claude|anthropic|openai|chatgpt|codex|copilot|gemini|cursor|llm)(ai|bot|agent|code|cli)?([^[:alpha:]]|$)|\[bot\]'
 
 # What the builds compare: HEAD with its merge base, or with --merge the
 # test merge of HEAD onto BASE with BASE. A conflict fails and skips the
